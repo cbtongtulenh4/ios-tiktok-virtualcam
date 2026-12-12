@@ -67,6 +67,8 @@ def connect_usb(port: int, udid: Optional[str] = None) -> socket.socket:
         print(f"[sender] Connecting over USB to {dev.serial} port {port} ...")
         sock = dev.connect(port)
 
+    sock.setblocking(True)
+    sock.settimeout(None)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     return sock
 
@@ -74,6 +76,8 @@ def connect_usb(port: int, udid: Optional[str] = None) -> socket.socket:
 def connect_lan(host: str, port: int) -> socket.socket:
     print(f"[sender] Connecting over LAN to {host}:{port} ...")
     sock = socket.create_connection((host, port), timeout=10)
+    sock.settimeout(None)
+    sock.setblocking(True)
     sock.settimeout(None)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     return sock

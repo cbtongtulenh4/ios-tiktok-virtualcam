@@ -19,11 +19,12 @@ import zipfile
 MH_MAGIC_64 = 0xFEEDFACF
 LC_SEGMENT_64 = 0x19
 LC_LOAD_DYLIB = 0x0C
+LC_CODE_SIGNATURE = 0x1D
 LC_LOAD_WEAK_DYLIB = 0x80000018
 
 
 def inject_load_dylib(macho_bytes: bytes, dylib_path: str, weak: bool = True) -> bytes:
-    """Append LC_LOAD_WEAK_DYLIB (or LC_LOAD_DYLIB) into a 64-bit Mach-O header."""
+    """Insert LC_LOAD_WEAK_DYLIB (or LC_LOAD_DYLIB) into a 64-bit Mach-O header (before LC_CODE_SIGNATURE)."""
     data = bytearray(macho_bytes)
     magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved = struct.unpack_from(
         "<IIIIIIII", data, 0
@@ -33,6 +34,7 @@ def inject_load_dylib(macho_bytes: bytes, dylib_path: str, weak: bool = True) ->
 
     off = 32
     first_text_sect_off = None
+    code_sig_off = None
     existing_dylibs = []
 
     for _ in range(ncmds):
@@ -41,6 +43,8 @@ def inject_load_dylib(macho_bytes: bytes, dylib_path: str, weak: bool = True) ->
             str_off = struct.unpack_from("<I", data, off + 8)[0]
             name = data[off + str_off : off + cmdsize].split(b"\x00", 1)[0].decode("utf-8", "ignore")
             existing_dylibs.append(name)
+        elif cmd == LC_CODE_SIGNATURE:
+            code_sig_off = off
         elif cmd == LC_SEGMENT_64:
             segname = data[off + 8 : off + 24].split(b"\x00", 1)[0].decode("utf-8", "ignore")
             nsects = struct.unpack_from("<I", data, off + 64)[0]
@@ -52,9 +56,6 @@ def inject_load_dylib(macho_bytes: bytes, dylib_path: str, weak: bool = True) ->
         print(f"[inject_ipa] '{dylib_path}' already present in Mach-O load commands (skipping header edit)")
         return bytes(data)
 
-    # Build dylib_command:
-    # uint32 cmd, uint32 cmdsize, uint32 name_offset(24), uint32 timestamp(2),
-    # uint32 current_version(0x10000), uint32 compat_version(0x10000), char name[] + 8-byte aligned padding
     name_bytes = dylib_path.encode("utf-8") + b"\x00"
     raw_len = 24 + len(name_bytes)
     cmdsize = (raw_len + 7) & ~7  # 8-byte aligned for 64-bit Mach-O
@@ -73,12 +74,16 @@ def inject_load_dylib(macho_bytes: bytes, dylib_path: str, weak: bool = True) ->
         + (b"\x00" * pad_len)
     )
 
-    # Write into zero padding right after existing load commands
-    data[header_end : header_end + cmdsize] = dylib_cmd
+    if code_sig_off is not None:
+        # Insert BEFORE LC_CODE_SIGNATURE so LC_CODE_SIGNATURE remains the final load command
+        tail_cmds = bytes(data[code_sig_off:header_end])
+        data[code_sig_off : code_sig_off + cmdsize] = dylib_cmd
+        data[code_sig_off + cmdsize : header_end + cmdsize] = tail_cmds
+    else:
+        data[header_end : header_end + cmdsize] = dylib_cmd
 
-    # Update mach_header_64: ncmds and sizeofcmds
     struct.pack_into("<II", data, 16, ncmds + 1, sizeofcmds + cmdsize)
-    print(f"[inject_ipa] Injected {dylib_path} ({cmdsize} bytes, ncmds: {ncmds} -> {ncmds + 1})")
+    print(f"[inject_ipa] Injected {dylib_path} ({cmdsize} bytes, ncmds: {ncmds} -> {ncmds + 1}, before LC_CODE_SIGNATURE={code_sig_off is not None})")
     return bytes(data)
 
 

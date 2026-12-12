@@ -9,6 +9,7 @@
 #import <unistd.h>
 #import <errno.h>
 #import <os/lock.h>
+#import <os/log.h>
 
 @implementation VCamServer {
     int _listenFd;
@@ -148,44 +149,63 @@ static BOOL writeExact(int fd, const uint8_t *buf, size_t len) {
 
 - (void)_runAcceptLoop {
     while (YES) {
-        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        int fd = socket(AF_INET6, SOCK_STREAM, 0);
+        BOOL isV6 = (fd >= 0);
+        if (!isV6) {
+            fd = socket(AF_INET, SOCK_STREAM, 0);
+        }
         if (fd < 0) {
+            os_log_error(OS_LOG_DEFAULT, "[VirtualCam] socket() failed: %{public}s", strerror(errno));
             [NSThread sleepForTimeInterval:1.0];
             continue;
         }
 
         int yes = 1;
+        int no = 0;
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 #ifdef SO_NOSIGPIPE
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
 #endif
 
-        struct sockaddr_in addr;
-        memset(&addr, 0, sizeof(addr));
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
-        addr.sin_port = htons(_listenPort);
+        int bindRes = -1;
+        if (isV6) {
+            // Dual-stack: accepts both IPv6 (::1) and IPv4 (127.0.0.1 / LAN)
+            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &no, sizeof(no));
+            struct sockaddr_in6 addr6;
+            memset(&addr6, 0, sizeof(addr6));
+            addr6.sin6_family = AF_INET6;
+            addr6.sin6_addr = in6addr_any;
+            addr6.sin6_port = htons(_listenPort);
+            bindRes = bind(fd, (struct sockaddr *)&addr6, sizeof(addr6));
+        } else {
+            struct sockaddr_in addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_ANY);
+            addr.sin_port = htons(_listenPort);
+            bindRes = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+        }
 
-        if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-            NSLog(@"[VirtualCam] bind port %u failed: %s", _listenPort, strerror(errno));
+        if (bindRes < 0) {
+            os_log_error(OS_LOG_DEFAULT, "[VirtualCam] bind port %u failed: %{public}s", _listenPort, strerror(errno));
             close(fd);
             [NSThread sleepForTimeInterval:2.0];
             continue;
         }
 
-        if (listen(fd, 2) < 0) {
-            NSLog(@"[VirtualCam] listen failed: %s", strerror(errno));
+        if (listen(fd, 4) < 0) {
+            os_log_error(OS_LOG_DEFAULT, "[VirtualCam] listen failed: %{public}s", strerror(errno));
             close(fd);
             [NSThread sleepForTimeInterval:2.0];
             continue;
         }
 
         _listenFd = fd;
-        NSLog(@"[VirtualCam] TCP server listening on port %u (bundle=%@)",
-              _listenPort, [[NSBundle mainBundle] bundleIdentifier]);
+        os_log_error(OS_LOG_DEFAULT, "[VirtualCam] TCP server listening on port %u (v6=%d bundle=%{public}@)",
+                     _listenPort, (int)isV6, [[NSBundle mainBundle] bundleIdentifier]);
 
         while (YES) {
-            struct sockaddr_in cliAddr;
+            struct sockaddr_storage cliAddr;
             socklen_t cliLen = sizeof(cliAddr);
             int cfd = accept(fd, (struct sockaddr *)&cliAddr, &cliLen);
             if (cfd < 0) {

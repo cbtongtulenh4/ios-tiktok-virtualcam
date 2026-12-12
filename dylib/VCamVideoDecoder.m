@@ -1,6 +1,7 @@
 #import "VCamVideoDecoder.h"
 #import <VideoToolbox/VideoToolbox.h>
 #import <os/lock.h>
+#import <os/log.h>
 #import <string.h>
 
 static void VCamDecompressionCallback(void *decompressionOutputRefCon,
@@ -31,10 +32,6 @@ static void VCamDecompressionCallback(void *decompressionOutputRefCon,
     VTPixelTransferSessionRef _transferSession;
     VTPixelRotationSessionRef _rotationSession;
     int _currentRotation;
-    CVPixelBufferPoolRef _dstPool;
-    size_t _poolWidth;
-    size_t _poolHeight;
-    OSType _poolFormat;
 
     CVPixelBufferPoolRef _rotPool;
     size_t _rotPoolWidth;
@@ -75,7 +72,6 @@ static void VCamDecompressionCallback(void *decompressionOutputRefCon,
     [self reset];
     if (_transferSession) CFRelease(_transferSession);
     if (_rotationSession) CFRelease(_rotationSession);
-    if (_dstPool) CVPixelBufferPoolRelease(_dstPool);
     if (_rotPool) CVPixelBufferPoolRelease(_rotPool);
 }
 
@@ -131,7 +127,7 @@ static void VCamDecompressionCallback(void *decompressionOutputRefCon,
     OSStatus status = CMVideoFormatDescriptionCreateFromH264ParameterSets(
         kCFAllocatorDefault, 2, paramSets, paramSizes, 4, &fmt);
     if (status != noErr || !fmt) {
-        NSLog(@"[VirtualCam] Failed to create H264 format desc: %d", (int)status);
+        os_log_error(OS_LOG_DEFAULT, "[VirtualCam] Failed to create H264 format desc: %d", (int)status);
         return NO;
     }
 
@@ -154,7 +150,7 @@ static void VCamDecompressionCallback(void *decompressionOutputRefCon,
         &session);
     if (status != noErr || !session) {
         CFRelease(fmt);
-        NSLog(@"[VirtualCam] Failed to create VTDecompressionSession: %d", (int)status);
+        os_log_error(OS_LOG_DEFAULT, "[VirtualCam] Failed to create VTDecompressionSession: %d", (int)status);
         return NO;
     }
 
@@ -290,7 +286,7 @@ static size_t findStartCode(const uint8_t *buf, size_t len, size_t start, size_t
     CFRelease(sampleBuf);
 
     if (status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr) {
-        NSLog(@"[VirtualCam] Decode session invalidated (%d), recreating", (int)status);
+        os_log_error(OS_LOG_DEFAULT, "[VirtualCam] Decode session invalidated (%d), recreating", (int)status);
         if (_decodeSession) {
             VTDecompressionSessionInvalidate(_decodeSession);
             CFRelease(_decodeSession);
@@ -299,54 +295,41 @@ static size_t findStartCode(const uint8_t *buf, size_t len, size_t start, size_t
     }
 }
 
-- (CVPixelBufferPoolRef)_poolForWidth:(size_t)w height:(size_t)h format:(OSType)fmt isRot:(BOOL)isRot {
-    CVPixelBufferPoolRef *poolPtr = isRot ? &_rotPool : &_dstPool;
-    size_t *wPtr = isRot ? &_rotPoolWidth : &_poolWidth;
-    size_t *hPtr = isRot ? &_rotPoolHeight : &_poolHeight;
-    OSType *fPtr = isRot ? &_rotPoolFormat : &_poolFormat;
-
-    if (*poolPtr && *wPtr == w && *hPtr == h && *fPtr == fmt) {
-        return *poolPtr;
+- (CVPixelBufferPoolRef)_rotPoolForWidth:(size_t)w height:(size_t)h format:(OSType)fmt {
+    if (_rotPool && _rotPoolWidth == w && _rotPoolHeight == h && _rotPoolFormat == fmt) {
+        return _rotPool;
     }
-    if (*poolPtr) {
-        CVPixelBufferPoolRelease(*poolPtr);
-        *poolPtr = NULL;
+    if (_rotPool) {
+        CVPixelBufferPoolRelease(_rotPool);
+        _rotPool = NULL;
     }
-
     NSDictionary *attrs = @{
         (id)kCVPixelBufferPixelFormatTypeKey : @(fmt),
         (id)kCVPixelBufferWidthKey : @(w),
         (id)kCVPixelBufferHeightKey : @(h),
         (id)kCVPixelBufferIOSurfacePropertiesKey : @{}
     };
-    CVReturn ret = CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL, (__bridge CFDictionaryRef)attrs, poolPtr);
+    CVReturn ret = CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL, (__bridge CFDictionaryRef)attrs, &_rotPool);
     if (ret != kCVReturnSuccess) {
-        *poolPtr = NULL;
+        _rotPool = NULL;
         return NULL;
     }
-    *wPtr = w;
-    *hPtr = h;
-    *fPtr = fmt;
-    return *poolPtr;
+    _rotPoolWidth = w;
+    _rotPoolHeight = h;
+    _rotPoolFormat = fmt;
+    return _rotPool;
 }
 
-- (nullable CVPixelBufferRef)copyLatestFrameWithWidth:(size_t)width
-                                               height:(size_t)height
-                                          pixelFormat:(OSType)pixelFormat
-                                      rotationDegrees:(int)rotationDegrees {
+- (BOOL)renderLatestFrameIntoPixelBuffer:(CVPixelBufferRef)dstBuf
+                         rotationDegrees:(int)rotationDegrees {
+    if (!dstBuf) return NO;
+
     os_unfair_lock_lock(&_frameLock);
     CVPixelBufferRef src = _latestFrame ? CVPixelBufferRetain(_latestFrame) : NULL;
     os_unfair_lock_unlock(&_frameLock);
-    if (!src) return NULL;
+    if (!src) return NO;
 
-    // Fast path: exact match and no rotation
-    if (rotationDegrees == 0 &&
-        CVPixelBufferGetWidth(src) == width &&
-        CVPixelBufferGetHeight(src) == height &&
-        CVPixelBufferGetPixelFormatType(src) == pixelFormat) {
-        return src; // already retained
-    }
-
+    BOOL ok = NO;
     os_unfair_lock_lock(&_transferLock);
 
     CVPixelBufferRef transferSrc = src;
@@ -367,7 +350,7 @@ static size_t findStartCode(const uint8_t *buf, size_t len, size_t start, size_t
         size_t rotH = (rotationDegrees == 90 || rotationDegrees == 270) ? srcW : srcH;
         OSType srcFmt = CVPixelBufferGetPixelFormatType(src);
 
-        CVPixelBufferPoolRef rPool = [self _poolForWidth:rotW height:rotH format:srcFmt isRot:YES];
+        CVPixelBufferPoolRef rPool = [self _rotPoolForWidth:rotW height:rotH format:srcFmt];
         if (rPool && CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, rPool, &rotatedBuf) == kCVReturnSuccess) {
             if (VTPixelRotationSessionRotateImage(_rotationSession, src, rotatedBuf) == noErr) {
                 transferSrc = rotatedBuf;
@@ -378,104 +361,102 @@ static size_t findStartCode(const uint8_t *buf, size_t len, size_t start, size_t
         }
     }
 
-    // If rotatedBuf already matches destination, return it directly
-    if (rotatedBuf &&
-        CVPixelBufferGetWidth(rotatedBuf) == width &&
-        CVPixelBufferGetHeight(rotatedBuf) == height &&
-        CVPixelBufferGetPixelFormatType(rotatedBuf) == pixelFormat) {
-        os_unfair_lock_unlock(&_transferLock);
-        CVPixelBufferRelease(src);
-        return rotatedBuf;
-    }
-
-    CVPixelBufferRef dst = NULL;
-    CVPixelBufferPoolRef dPool = [self _poolForWidth:width height:height format:pixelFormat isRot:NO];
-    if (dPool && _transferSession &&
-        CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, dPool, &dst) == kCVReturnSuccess) {
-        OSStatus st = VTPixelTransferSessionTransferImage(_transferSession, transferSrc, dst);
-        if (st != noErr) {
-            CVPixelBufferRelease(dst);
-            dst = NULL;
-        }
+    if (_transferSession) {
+        OSStatus st = VTPixelTransferSessionTransferImage(_transferSession, transferSrc, dstBuf);
+        ok = (st == noErr);
     }
 
     os_unfair_lock_unlock(&_transferLock);
     if (rotatedBuf) CVPixelBufferRelease(rotatedBuf);
     CVPixelBufferRelease(src);
-    return dst;
+    return ok;
 }
 
-- (nullable CVPixelBufferRef)copyTestCardWithWidth:(size_t)width
-                                            height:(size_t)height
-                                       pixelFormat:(OSType)pixelFormat {
+- (BOOL)renderTestCardIntoPixelBuffer:(CVPixelBufferRef)dstBuf {
+    if (!dstBuf) return NO;
+
+    size_t width = CVPixelBufferGetWidth(dstBuf);
+    size_t height = CVPixelBufferGetHeight(dstBuf);
+    if (width < 16 || height < 16) return NO;
+
     os_unfair_lock_lock(&_transferLock);
-    CVPixelBufferPoolRef pool = [self _poolForWidth:width height:height format:pixelFormat isRot:NO];
-    CVPixelBufferRef buf = NULL;
-    if (pool) {
-        CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buf);
-    }
     uint32_t frame = _testCardFrameCounter++;
     os_unfair_lock_unlock(&_transferLock);
 
-    if (!buf) return NULL;
+    if (CVPixelBufferLockBaseAddress(dstBuf, 0) != kCVReturnSuccess) {
+        return NO;
+    }
 
-    CVPixelBufferLockBaseAddress(buf, 0);
-    if (CVPixelBufferIsPlanar(buf)) {
-        // NV12 (420f / 420v)
-        uint8_t *yPlane = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(buf, 0);
-        size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(buf, 0);
-        uint8_t *uvPlane = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(buf, 1);
-        size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(buf, 1);
+    BOOL rendered = NO;
+    OSType fmt = CVPixelBufferGetPixelFormatType(dstBuf);
+    if (CVPixelBufferIsPlanar(dstBuf) &&
+        CVPixelBufferGetPlaneCount(dstBuf) >= 2 &&
+        (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+         fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)) {
+        uint8_t *yPlane = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dstBuf, 0);
+        size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(dstBuf, 0);
+        size_t yH = CVPixelBufferGetHeightOfPlane(dstBuf, 0);
+        size_t yW = CVPixelBufferGetWidthOfPlane(dstBuf, 0);
 
-        // SMPTE-like 8 vertical color bars in Y, U, V
-        static const uint8_t barY[8] = { 235, 210, 170, 145, 106,  81,  41,  16 };
-        static const uint8_t barU[8] = { 128,  16, 166,  54, 202,  90, 240, 128 };
-        static const uint8_t barV[8] = { 128, 146,  16,  34, 222, 240, 110, 128 };
+        uint8_t *uvPlane = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dstBuf, 1);
+        size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(dstBuf, 1);
+        size_t uvH = CVPixelBufferGetHeightOfPlane(dstBuf, 1);
+        size_t uvW = CVPixelBufferGetWidthOfPlane(dstBuf, 1);
 
-        size_t moveY = (frame * 6) % height;
-        for (size_t y = 0; y < height; y++) {
-            uint8_t *row = yPlane + y * yStride;
-            BOOL isMovingBar = (y >= moveY && y < moveY + 24);
-            for (size_t x = 0; x < width; x++) {
-                if (isMovingBar) {
-                    row[x] = 240;
-                } else {
-                    size_t bar = (x * 8) / width;
-                    if (bar > 7) bar = 7;
-                    row[x] = barY[bar];
+        if (yPlane && uvPlane && yStride >= yW && uvStride >= uvW * 2) {
+            static const uint8_t barY[8] = { 235, 210, 170, 145, 106,  81,  41,  16 };
+            static const uint8_t barU[8] = { 128,  16, 166,  54, 202,  90, 240, 128 };
+            static const uint8_t barV[8] = { 128, 146,  16,  34, 222, 240, 110, 128 };
+
+            size_t moveY = (frame * 6) % yH;
+            for (size_t y = 0; y < yH; y++) {
+                uint8_t *row = yPlane + y * yStride;
+                BOOL isMovingBar = (y >= moveY && y < moveY + 24);
+                for (size_t x = 0; x < yW; x++) {
+                    if (isMovingBar) {
+                        row[x] = 240;
+                    } else {
+                        size_t bar = (x * 8) / yW;
+                        if (bar > 7) bar = 7;
+                        row[x] = barY[bar];
+                    }
                 }
             }
-        }
-        for (size_t y = 0; y < height / 2; y++) {
-            uint8_t *row = uvPlane + y * uvStride;
-            for (size_t x = 0; x < width / 2; x++) {
-                size_t bar = (x * 16) / width;
-                if (bar > 7) bar = 7;
-                row[x * 2]     = barU[bar];
-                row[x * 2 + 1] = barV[bar];
+            for (size_t y = 0; y < uvH; y++) {
+                uint8_t *row = uvPlane + y * uvStride;
+                for (size_t x = 0; x < uvW; x++) {
+                    size_t bar = (x * 8) / uvW;
+                    if (bar > 7) bar = 7;
+                    row[x * 2]     = barU[bar];
+                    row[x * 2 + 1] = barV[bar];
+                }
             }
+            rendered = YES;
         }
-    } else {
-        // BGRA fallback
-        uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(buf);
-        size_t stride = CVPixelBufferGetBytesPerRow(buf);
-        static const uint32_t colors[8] = {
-            0xFFFFFFFF, 0xFFFFFF00, 0xFF00FFFF, 0xFF00FF00,
-            0xFFFF00FF, 0xFFFF0000, 0xFF0000FF, 0xFF101010
-        };
-        size_t moveY = (frame * 6) % height;
-        for (size_t y = 0; y < height; y++) {
-            uint32_t *row = (uint32_t *)(base + y * stride);
-            BOOL isMovingBar = (y >= moveY && y < moveY + 24);
-            for (size_t x = 0; x < width; x++) {
-                size_t bar = (x * 8) / width;
-                if (bar > 7) bar = 7;
-                row[x] = isMovingBar ? 0xFFFFFFFF : colors[bar];
+    } else if (fmt == kCVPixelFormatType_32BGRA) {
+        uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(dstBuf);
+        size_t stride = CVPixelBufferGetBytesPerRow(dstBuf);
+        if (base && stride >= width * 4) {
+            static const uint32_t colors[8] = {
+                0xFFFFFFFF, 0xFFFFFF00, 0xFF00FFFF, 0xFF00FF00,
+                0xFFFF00FF, 0xFFFF0000, 0xFF0000FF, 0xFF101010
+            };
+            size_t moveY = (frame * 6) % height;
+            for (size_t y = 0; y < height; y++) {
+                uint32_t *row = (uint32_t *)(base + y * stride);
+                BOOL isMovingBar = (y >= moveY && y < moveY + 24);
+                for (size_t x = 0; x < width; x++) {
+                    size_t bar = (x * 8) / width;
+                    if (bar > 7) bar = 7;
+                    row[x] = isMovingBar ? 0xFFFFFFFF : colors[bar];
+                }
             }
+            rendered = YES;
         }
     }
-    CVPixelBufferUnlockBaseAddress(buf, 0);
-    return buf;
+
+    CVPixelBufferUnlockBaseAddress(dstBuf, 0);
+    return rendered;
 }
 
 @end

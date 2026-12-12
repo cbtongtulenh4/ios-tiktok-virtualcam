@@ -17,19 +17,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// YES if a decoded frame is available and recent (< 3 seconds old).
 - (BOOL)hasFreshFrame;
 
-/// Copy/convert the latest decoded frame to match exact target width, height, and pixelFormat.
-/// rotationDegrees must be 0, 90, 180, or 270.
-/// Caller owns returned CVPixelBufferRef (must CVPixelBufferRelease).
-- (nullable CVPixelBufferRef)copyLatestFrameWithWidth:(size_t)width
-                                               height:(size_t)height
-                                          pixelFormat:(OSType)pixelFormat
-                                      rotationDegrees:(int)rotationDegrees CF_RETURNS_RETAINED;
+/// Render latest decoded frame directly into TikTok's existing CVPixelBuffer (in-place, preserving all attachments).
+/// Returns YES on success.
+- (BOOL)renderLatestFrameIntoPixelBuffer:(CVPixelBufferRef)dstBuf
+                         rotationDegrees:(int)rotationDegrees;
 
-/// Render an animated test card matching target width, height, and pixelFormat.
-/// Caller owns returned CVPixelBufferRef (must CVPixelBufferRelease).
-- (nullable CVPixelBufferRef)copyTestCardWithWidth:(size_t)width
-                                            height:(size_t)height
-                                       pixelFormat:(OSType)pixelFormat CF_RETURNS_RETAINED;
+/// Render animated color-bar test card directly into TikTok's existing CVPixelBuffer (in-place).
+/// Returns YES on success.
+- (BOOL)renderTestCardIntoPixelBuffer:(CVPixelBufferRef)dstBuf;
 
 @end
 

@@ -37,55 +37,17 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     [srv recordVideoFrameWithWidth:w height:h format:fmt];
 
     VCamMode mode = srv.mode;
-    CVPixelBufferRef replacement = NULL;
-
     if (mode == VCamModeTestCard) {
-        replacement = [[VCamVideoDecoder sharedDecoder] copyTestCardWithWidth:w height:h pixelFormat:fmt];
+        [[VCamVideoDecoder sharedDecoder] renderTestCardIntoPixelBuffer:origBuf];
     } else if (mode == VCamModeStream) {
         VCamVideoDecoder *dec = [VCamVideoDecoder sharedDecoder];
         if ([dec hasFreshFrame]) {
-            replacement = [dec copyLatestFrameWithWidth:w
-                                                 height:h
-                                            pixelFormat:fmt
-                                        rotationDegrees:srv.rotationDegrees];
+            [dec renderLatestFrameIntoPixelBuffer:origBuf rotationDegrees:srv.rotationDegrees];
         }
     }
 
-    if (!replacement) {
-        [target captureOutput:output didOutputSampleBuffer:sampleBuffer fromConnection:connection];
-        return;
-    }
-
-    CMVideoFormatDescriptionRef fmtDesc = NULL;
-    OSStatus st = CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, replacement, &fmtDesc);
-    if (st != noErr || !fmtDesc) {
-        CVPixelBufferRelease(replacement);
-        [target captureOutput:output didOutputSampleBuffer:sampleBuffer fromConnection:connection];
-        return;
-    }
-
-    CMSampleTimingInfo timing;
-    if (CMSampleBufferGetSampleTimingInfo(sampleBuffer, 0, &timing) != noErr) {
-        timing.duration = CMSampleBufferGetDuration(sampleBuffer);
-        timing.presentationTimeStamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
-        timing.decodeTimeStamp = kCMTimeInvalid;
-    }
-
-    CMSampleBufferRef newSample = NULL;
-    st = CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault,
-                                                  replacement,
-                                                  fmtDesc,
-                                                  &timing,
-                                                  &newSample);
-    CFRelease(fmtDesc);
-    CVPixelBufferRelease(replacement);
-
-    if (st == noErr && newSample) {
-        [target captureOutput:output didOutputSampleBuffer:newSample fromConnection:connection];
-        CFRelease(newSample);
-    } else {
-        [target captureOutput:output didOutputSampleBuffer:sampleBuffer fromConnection:connection];
-    }
+    // Pass TikTok's original sampleBuffer untouched (preserves all attachments, timing, EXIF, intrinsic matrix)
+    [target captureOutput:output didOutputSampleBuffer:sampleBuffer fromConnection:connection];
 }
 
 - (void)captureOutput:(AVCaptureOutput *)output

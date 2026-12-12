@@ -8,6 +8,7 @@
 #import <arpa/inet.h>
 #import <unistd.h>
 #import <errno.h>
+#import <math.h>
 #import <os/lock.h>
 #import <os/log.h>
 
@@ -367,29 +368,37 @@ static NSString *fourCCString(OSType code) {
     _lastTelemetryTime = now;
     os_unfair_lock_unlock(&_statsLock);
 
+    if (!isfinite(fps)) fps = 0.0;
+    if (!isfinite(auRate)) auRate = 0.0;
+
     NSString *modeStr = (self.mode == VCamModeStream) ? @"stream" :
                         (self.mode == VCamModeTestCard) ? @"testcard" : @"passthrough";
 
-    NSDictionary *tel = @{
-        @"bundleId": [[NSBundle mainBundle] bundleIdentifier] ?: @"",
-        @"port": @(_listenPort),
-        @"mode": modeStr,
-        @"rotation": @(self.rotationDegrees),
-        @"camWidth": @(w),
-        @"camHeight": @(h),
-        @"camFormat": fourCCString(fmt),
-        @"camFps": @(round(fps * 10.0) / 10.0),
-        @"videoHits": @(vHits),
-        @"audioCaptureHits": @(acHits),
-        @"audioUnitHits": @(auHits),
-        @"audioUnitRate": @(auRate),
-        @"audioUnitChannels": @(auCh),
-        @"audioUnitFloat": @(auFloat),
-        @"hasFrame": @([[VCamVideoDecoder sharedDecoder] hasFreshFrame]),
-        @"audioActive": @([[VCamRingBuffer sharedBuffer] isActive])
-    };
-
-    NSData *json = [NSJSONSerialization dataWithJSONObject:tel options:0 error:nil];
+    NSData *json = nil;
+    @try {
+        NSDictionary *tel = @{
+            @"bundleId": [[NSBundle mainBundle] bundleIdentifier] ?: @"",
+            @"port": @(_listenPort),
+            @"mode": modeStr,
+            @"rotation": @(self.rotationDegrees),
+            @"camWidth": @(w),
+            @"camHeight": @(h),
+            @"camFormat": fourCCString(fmt),
+            @"camFps": @(round(fps * 10.0) / 10.0),
+            @"videoHits": @(vHits),
+            @"audioCaptureHits": @(acHits),
+            @"audioUnitHits": @(auHits),
+            @"audioUnitRate": @(auRate),
+            @"audioUnitChannels": @(auCh),
+            @"audioUnitFloat": @(auFloat),
+            @"hasFrame": @([[VCamVideoDecoder sharedDecoder] hasFreshFrame]),
+            @"audioActive": @([[VCamRingBuffer sharedBuffer] isActive])
+        };
+        json = [NSJSONSerialization dataWithJSONObject:tel options:0 error:nil];
+    } @catch (NSException *ex) {
+        os_log_error(OS_LOG_DEFAULT, "[VirtualCam] Telemetry serialize exception: %{public}@", ex);
+        return;
+    }
     if (!json) return;
 
     uint8_t hdr[VCAM_PKT_HEADER_SIZE];

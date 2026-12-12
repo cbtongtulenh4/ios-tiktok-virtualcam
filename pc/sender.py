@@ -18,6 +18,8 @@ Examples:
 """
 
 import argparse
+import asyncio
+import inspect
 import json
 import os
 import shutil
@@ -48,11 +50,23 @@ def connect_usb(port: int, udid: Optional[str] = None) -> socket.socket:
             "pymobiledevice3 is required for --usb mode. Install with: pip install pymobiledevice3"
         ) from exc
 
-    dev = usbmux.select_device(udid)
-    if dev is None:
-        raise RuntimeError("No iPhone detected over USB. Connect iPhone and unlock it.")
-    print(f"[sender] Connecting over USB to {dev.serial} port {port} ...")
-    sock = dev.connect(port)
+    async def _connect_async() -> socket.socket:
+        dev = await usbmux.select_device(udid)
+        if dev is None:
+            raise RuntimeError("No iPhone detected over USB. Connect iPhone and unlock it.")
+        print(f"[sender] Connecting over USB to {dev.serial} port {port} ...")
+        sock = await dev.connect(port)
+        return sock
+
+    if inspect.iscoroutinefunction(usbmux.select_device):
+        sock = asyncio.run(_connect_async())
+    else:
+        dev = usbmux.select_device(udid)
+        if dev is None:
+            raise RuntimeError("No iPhone detected over USB. Connect iPhone and unlock it.")
+        print(f"[sender] Connecting over USB to {dev.serial} port {port} ...")
+        sock = dev.connect(port)
+
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     return sock
 
@@ -119,14 +133,26 @@ def build_ffmpeg_input_args(source: str, loop: bool, region: Optional[str], wind
 
 
 def split_annexb_access_units(stream, stop_evt: threading.Event):
-    """Yield complete H.264 Annex-B access units (grouping SPS+PPS+IDR together)."""
+    """Yield complete H.264 Annex-B access units (grouping SPS+PPS+IDR together).
+
+    Handles both 3-byte (00 00 01) and 4-byte (00 00 00 01) Annex-B start codes.
+    """
     buf = bytearray()
     pending_params = bytearray()
-    sc4 = b"\x00\x00\x00\x01"
 
-    def find_next_sc(data: bytes, start: int) -> int:
-        idx = data.find(sc4, start)
-        return idx
+    def find_next_sc(data: bytearray, start: int) -> tuple[int, int]:
+        n = len(data)
+        i = start
+        while i + 3 <= n:
+            idx = data.find(b"\x00\x00", i)
+            if idx < 0 or idx + 3 > n:
+                return -1, 0
+            if data[idx + 2] == 1:
+                return idx, 3
+            if idx + 4 <= n and data[idx + 2] == 0 and data[idx + 3] == 1:
+                return idx, 4
+            i = idx + 1
+        return -1, 0
 
     while not stop_evt.is_set():
         chunk = stream.read(16384)
@@ -134,22 +160,26 @@ def split_annexb_access_units(stream, stop_evt: threading.Event):
             break
         buf.extend(chunk)
 
-        # Extract complete NAL units separated by 4-byte start codes
-        first = find_next_sc(buf, 0)
+        first, sc_len = find_next_sc(buf, 0)
         if first < 0:
+            if len(buf) > 4:
+                del buf[:-4]
             continue
         if first > 0:
             del buf[:first]
 
         while True:
-            nxt = find_next_sc(buf, 4)
+            nxt, next_sc_len = find_next_sc(buf, sc_len)
             if nxt < 0:
                 break
             nalu = bytes(buf[:nxt])
             del buf[:nxt]
-            if len(nalu) < 5:
+            cur_sc_len = sc_len
+            sc_len = next_sc_len
+
+            if len(nalu) <= cur_sc_len:
                 continue
-            nal_type = nalu[4] & 0x1F
+            nal_type = nalu[cur_sc_len] & 0x1F
             if nal_type in (7, 8, 6, 9):  # SPS, PPS, SEI, AUD
                 pending_params.extend(nalu)
             elif nal_type in (1, 5):  # Non-IDR or IDR slice
@@ -157,6 +187,14 @@ def split_annexb_access_units(stream, stop_evt: threading.Event):
                 au = bytes(pending_params) + nalu
                 pending_params.clear()
                 yield au, is_key
+
+    # Flush final buffered NALU at EOF
+    if len(buf) > 4:
+        first, sc_len = find_next_sc(buf, 0)
+        if first == 0 and len(buf) > sc_len:
+            nal_type = buf[sc_len] & 0x1F
+            if nal_type in (1, 5):
+                yield bytes(pending_params) + bytes(buf), (nal_type == 5)
 
 
 def audio_sender_thread(
@@ -307,7 +345,7 @@ def main() -> int:
             "-b:v", args.bitrate,
             "-maxrate", args.bitrate,
             "-bufsize", args.bitrate,
-            "-x264-params", "repeat-headers=1:annexb=1",
+            "-x264-params", "repeat-headers=1:annexb=1:sliced-threads=0:slices=1",
             "-f", "h264",
             "pipe:1",
         ]

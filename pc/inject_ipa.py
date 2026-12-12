@@ -93,6 +93,7 @@ def inject_ipa(
     out_path: str,
     bundle_id: str | None = None,
     display_name: str | None = None,
+    remove_plugins: bool = True,
 ) -> None:
     if not os.path.isfile(ipa_path):
         raise FileNotFoundError(f"IPA not found: {ipa_path}")
@@ -112,11 +113,13 @@ def inject_ipa(
 
         info_path = app_dir + "Info.plist"
         info = plistlib.loads(zin.read(info_path))
+        orig_bundle_id = info.get("CFBundleIdentifier", "")
         exec_name = info["CFBundleExecutable"]
         exec_path = app_dir + exec_name
         target_dylib_zip_path = app_dir + "Frameworks/VirtualCam.dylib"
+        plugins_prefix = app_dir + "PlugIns/"
 
-        print(f"[inject_ipa] App: {app_dir} | Executable: {exec_name} | Original BundleID: {info.get('CFBundleIdentifier')}")
+        print(f"[inject_ipa] App: {app_dir} | Executable: {exec_name} | Original BundleID: {orig_bundle_id}")
 
         if bundle_id:
             info["CFBundleIdentifier"] = bundle_id
@@ -125,6 +128,8 @@ def inject_ipa(
             info["CFBundleDisplayName"] = display_name
             info["CFBundleName"] = display_name
             print(f"[inject_ipa] Updated CFBundleDisplayName -> {display_name}")
+        if remove_plugins:
+            print("[inject_ipa] Stripping PlugIns/*.appex to avoid extension BundleID/entitlement mismatch")
 
         patched_exec = inject_load_dylib(zin.read(exec_path), "@rpath/VirtualCam.dylib", weak=True)
         patched_info = plistlib.dumps(info, fmt=plistlib.FMT_BINARY)
@@ -134,12 +139,25 @@ def inject_ipa(
             for item in zin.infolist():
                 if item.filename == target_dylib_zip_path:
                     continue
+                if remove_plugins and item.filename.startswith(plugins_prefix):
+                    continue
                 if item.filename == exec_path:
                     zout.writestr(item, patched_exec)
                 elif item.filename == info_path and (bundle_id or display_name):
                     zout.writestr(item, patched_info)
+                elif (
+                    not remove_plugins
+                    and bundle_id
+                    and orig_bundle_id
+                    and item.filename.startswith(plugins_prefix)
+                    and item.filename.endswith(".appex/Info.plist")
+                ):
+                    pinfo = plistlib.loads(zin.read(item.filename))
+                    pbid = pinfo.get("CFBundleIdentifier", "")
+                    if pbid.startswith(orig_bundle_id + "."):
+                        pinfo["CFBundleIdentifier"] = bundle_id + pbid[len(orig_bundle_id) :]
+                    zout.writestr(item, plistlib.dumps(pinfo, fmt=plistlib.FMT_BINARY))
                 else:
-                    # Stream copy unchanged entries cleanly
                     zout.writestr(item, zin.read(item.filename))
 
             # Add VirtualCam.dylib with executable Unix permissions (0755)
@@ -159,9 +177,10 @@ def main() -> int:
     parser.add_argument("--out", default="dist/TikTok_VirtualCam.ipa", help="Output patched IPA")
     parser.add_argument("--bundle-id", default=None, help="Optional new CFBundleIdentifier (e.g. com.zhiliaoapp.musically.1)")
     parser.add_argument("--display-name", default=None, help="Optional new app display name (e.g. p1)")
+    parser.add_argument("--keep-plugins", action="store_true", help="Keep PlugIns/*.appex (rewriting their BundleID prefix)")
     args = parser.parse_args()
 
-    inject_ipa(args.ipa, args.dylib, args.out, args.bundle_id, args.display_name)
+    inject_ipa(args.ipa, args.dylib, args.out, args.bundle_id, args.display_name, remove_plugins=(not args.keep_plugins))
     return 0
 
 

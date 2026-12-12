@@ -1,0 +1,45 @@
+name: Build VirtualCam.dylib (iOS arm64)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-dylib:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode & iPhoneOS SDK info
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Build VirtualCam.dylib (arm64)
+        run: |
+          make -C dylib clean all
+
+      - name: Upload VirtualCam.dylib Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VirtualCam-dylib-arm64
+          path: dylib/build/VirtualCam.dylib
+          retention-days: 30
+
+      - name: Publish to latest GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest dylib/build/VirtualCam.dylib --clobber
+          else
+            gh release create latest dylib/build/VirtualCam.dylib \
+              --title "VirtualCam.dylib (latest)" \
+              --notes "Automated arm64 iOS build from commit ${{ github.sha }}"
+          fi

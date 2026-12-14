@@ -470,7 +470,46 @@ static BOOL hooked_canGoLive1080p_YES(id self, SEL _cmd) {
     return YES;
 }
 
-// 5. Diagnostic log on TTLHScheduleStreamData -setResolutionListAll:
+// 5. Capture 1080p TTLHVideoQualityOption from setResolutionListAll: & inject into resolutionList / setOptionList:
+static id gSaved1080Option = nil;
+
+static id vcamCreate1080QualityOption(void) {
+    if (gSaved1080Option) return gSaved1080Option;
+    Class cls = NSClassFromString(@"TTLHVideoQualityOption");
+    if (!cls) return nil;
+    id opt = [[cls alloc] init];
+    SEL setRes = NSSelectorFromString(@"setResolution:");
+    SEL setTitle = NSSelectorFromString(@"setTitle:");
+    SEL setDetail = NSSelectorFromString(@"setDetail:");
+    SEL setMinBr = NSSelectorFromString(@"setMinBitrate:");
+    if ([opt respondsToSelector:setRes]) ((void (*)(id, SEL, NSInteger))objc_msgSend)(opt, setRes, 4);
+    if ([opt respondsToSelector:setTitle]) ((void (*)(id, SEL, id))objc_msgSend)(opt, setTitle, @"1080p");
+    if ([opt respondsToSelector:setDetail]) ((void (*)(id, SEL, id))objc_msgSend)(opt, setDetail, @"");
+    if ([opt respondsToSelector:setMinBr]) ((void (*)(id, SEL, NSInteger))objc_msgSend)(opt, setMinBr, 2500);
+    return opt;
+}
+
+static NSArray *vcamEnsure1080InQualityOptions(NSArray *list, const char *tag) {
+    SEL resSel = NSSelectorFromString(@"resolution");
+    BOOL has1080 = NO;
+    NSMutableArray *desc = [NSMutableArray array];
+    for (id item in list) {
+        NSInteger res = [item respondsToSelector:resSel] ? ((NSInteger (*)(id, SEL))objc_msgSend)(item, resSel) : -1;
+        [desc addObject:[NSString stringWithFormat:@"%ld", (long)res]];
+        if (res == 4) has1080 = YES;
+    }
+    if (has1080) {
+        vcamLog1080(@"%s already has 1080p: [%@]", tag, [desc componentsJoinedByString:@","]);
+        return list;
+    }
+    id opt1080 = vcamCreate1080QualityOption();
+    if (!opt1080) return list;
+    NSMutableArray *mut = list ? [list mutableCopy] : [NSMutableArray array];
+    [mut insertObject:opt1080 atIndex:0];
+    vcamLog1080(@"%s injected 1080p (orig=[%@]) -> count=%lu", tag, [desc componentsJoinedByString:@","], (unsigned long)mut.count);
+    return mut;
+}
+
 static void (*orig_setResolutionListAll)(id, SEL, NSArray *);
 static void hooked_setResolutionListAll(id self, SEL _cmd, NSArray *list) {
     NSMutableArray *desc = [NSMutableArray array];
@@ -479,10 +518,88 @@ static void hooked_setResolutionListAll(id self, SEL _cmd, NSArray *list) {
     for (id item in list) {
         NSInteger res = [item respondsToSelector:resSel] ? ((NSInteger (*)(id, SEL))objc_msgSend)(item, resSel) : -1;
         id title = [item respondsToSelector:titleSel] ? ((id (*)(id, SEL))objc_msgSend)(item, titleSel) : @"";
+        if (res == 4) {
+            gSaved1080Option = item;
+        }
         [desc addObject:[NSString stringWithFormat:@"%ld(%@)", (long)res, title ?: @""]];
     }
     vcamLog1080(@"setResolutionListAll count=%lu items=[%@]", (unsigned long)list.count, [desc componentsJoinedByString:@", "]);
     orig_setResolutionListAll(self, _cmd, list);
+}
+
+static NSArray *(*orig_configCenterResolutionList)(id, SEL);
+static NSArray *hooked_configCenterResolutionList(id self, SEL _cmd) {
+    NSArray *list = orig_configCenterResolutionList(self, _cmd);
+    return vcamEnsure1080InQualityOptions(list, "TTLHVideoQualityConfigCenter.resolutionList");
+}
+
+static NSArray *(*orig_strategyMgrGetResList)(id, SEL);
+static NSArray *hooked_strategyMgrGetResList(id self, SEL _cmd) {
+    NSArray *list = orig_strategyMgrGetResList(self, _cmd);
+    return vcamEnsure1080InQualityOptions(list, "TTLHVideoQualityStrategyManager.getResolutionList");
+}
+
+static NSArray *(*orig_strategyMgrV2GetResList)(id, SEL);
+static NSArray *hooked_strategyMgrV2GetResList(id self, SEL _cmd) {
+    NSArray *list = orig_strategyMgrV2GetResList(self, _cmd);
+    return vcamEnsure1080InQualityOptions(list, "TTLHVideoQualityStrategyManagerV2.getResolutionList");
+}
+
+static void (*orig_panelModelSetOptionList)(id, SEL, NSArray *);
+static void hooked_panelModelSetOptionList(id self, SEL _cmd, NSArray *optionList) {
+    SEL resSel = NSSelectorFromString(@"streamResolution");
+    BOOL has1080 = NO;
+    NSMutableArray *desc = [NSMutableArray array];
+    for (id item in optionList) {
+        int32_t res = [item respondsToSelector:resSel] ? ((int32_t (*)(id, SEL))objc_msgSend)(item, resSel) : -1;
+        [desc addObject:[NSString stringWithFormat:@"%d", res]];
+        if (res == 4) has1080 = YES;
+    }
+    if (!has1080) {
+        Class itemCls = NSClassFromString(@"GBLBandwidthOptionItem");
+        if (itemCls) {
+            id item1080 = [[itemCls alloc] init];
+            SEL setRes = NSSelectorFromString(@"setStreamResolution:");
+            SEL setTitle = NSSelectorFromString(@"setTitle:");
+            SEL setDetail = NSSelectorFromString(@"setDetail:");
+            SEL setBitrate = NSSelectorFromString(@"setBitrate:");
+
+            NSString *title = @"1080p";
+            NSString *detail = @"";
+            NSInteger bitrate = 2500;
+            if (gSaved1080Option) {
+                SEL tSel = NSSelectorFromString(@"title");
+                SEL dSel = NSSelectorFromString(@"detail");
+                SEL bSel = NSSelectorFromString(@"minBitrate");
+                if ([gSaved1080Option respondsToSelector:tSel]) {
+                    id t = ((id (*)(id, SEL))objc_msgSend)(gSaved1080Option, tSel);
+                    if ([t isKindOfClass:[NSString class]] && [(NSString *)t length] > 0) title = t;
+                }
+                if ([gSaved1080Option respondsToSelector:dSel]) {
+                    id d = ((id (*)(id, SEL))objc_msgSend)(gSaved1080Option, dSel);
+                    if ([d isKindOfClass:[NSString class]]) detail = d;
+                }
+                if ([gSaved1080Option respondsToSelector:bSel]) {
+                    NSInteger b = ((NSInteger (*)(id, SEL))objc_msgSend)(gSaved1080Option, bSel);
+                    if (b > 0) bitrate = b;
+                }
+            }
+            if ([item1080 respondsToSelector:setRes]) ((void (*)(id, SEL, int32_t))objc_msgSend)(item1080, setRes, 4);
+            if ([item1080 respondsToSelector:setTitle]) ((void (*)(id, SEL, id))objc_msgSend)(item1080, setTitle, title);
+            if ([item1080 respondsToSelector:setDetail]) ((void (*)(id, SEL, id))objc_msgSend)(item1080, setDetail, detail);
+            if ([item1080 respondsToSelector:setBitrate]) ((void (*)(id, SEL, NSInteger))objc_msgSend)(item1080, setBitrate, bitrate);
+
+            NSMutableArray *mut = optionList ? [optionList mutableCopy] : [NSMutableArray array];
+            [mut insertObject:item1080 atIndex:0];
+            vcamLog1080(@"GBLBandwidthOptionPanelModel.setOptionList injected 1080p (orig=[%@]) -> count=%lu",
+                        [desc componentsJoinedByString:@","], (unsigned long)mut.count);
+            orig_panelModelSetOptionList(self, _cmd, mut);
+            return;
+        }
+    } else {
+        vcamLog1080(@"GBLBandwidthOptionPanelModel.setOptionList already has 1080p: [%@]", [desc componentsJoinedByString:@","]);
+    }
+    orig_panelModelSetOptionList(self, _cmd, optionList);
 }
 
 static BOOL gLive1080HooksInstalled = NO;
@@ -565,6 +682,46 @@ static void installLive1080Hooks(void) {
         Method m = class_getInstanceMethod(lyraxSchedCls, NSSelectorFromString(@"canGoLive1080p"));
         if (m) {
             method_setImplementation(m, (IMP)hooked_canGoLive1080p_YES);
+            hookedCount++;
+        }
+    }
+
+    Class cfgCenterCls = NSClassFromString(@"TTLHVideoQualityConfigCenter");
+    if (cfgCenterCls) {
+        Method m = class_getInstanceMethod(cfgCenterCls, NSSelectorFromString(@"resolutionList"));
+        if (m && method_getImplementation(m) != (IMP)hooked_configCenterResolutionList) {
+            orig_configCenterResolutionList = (NSArray *(*)(id, SEL))method_getImplementation(m);
+            method_setImplementation(m, (IMP)hooked_configCenterResolutionList);
+            hookedCount++;
+        }
+    }
+
+    Class stratMgrCls = NSClassFromString(@"TTLHVideoQualityStrategyManager");
+    if (stratMgrCls) {
+        Method m = class_getInstanceMethod(stratMgrCls, NSSelectorFromString(@"getResolutionList"));
+        if (m && method_getImplementation(m) != (IMP)hooked_strategyMgrGetResList) {
+            orig_strategyMgrGetResList = (NSArray *(*)(id, SEL))method_getImplementation(m);
+            method_setImplementation(m, (IMP)hooked_strategyMgrGetResList);
+            hookedCount++;
+        }
+    }
+
+    Class stratMgrV2Cls = NSClassFromString(@"TTLHVideoQualityStrategyManagerV2");
+    if (stratMgrV2Cls) {
+        Method m = class_getInstanceMethod(stratMgrV2Cls, NSSelectorFromString(@"getResolutionList"));
+        if (m && method_getImplementation(m) != (IMP)hooked_strategyMgrV2GetResList) {
+            orig_strategyMgrV2GetResList = (NSArray *(*)(id, SEL))method_getImplementation(m);
+            method_setImplementation(m, (IMP)hooked_strategyMgrV2GetResList);
+            hookedCount++;
+        }
+    }
+
+    Class panelModelCls = NSClassFromString(@"GBLBandwidthOptionPanelModel");
+    if (panelModelCls) {
+        Method m = class_getInstanceMethod(panelModelCls, NSSelectorFromString(@"setOptionList:"));
+        if (m && method_getImplementation(m) != (IMP)hooked_panelModelSetOptionList) {
+            orig_panelModelSetOptionList = (void (*)(id, SEL, NSArray *))method_getImplementation(m);
+            method_setImplementation(m, (IMP)hooked_panelModelSetOptionList);
             hookedCount++;
         }
     }

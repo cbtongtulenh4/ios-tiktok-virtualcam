@@ -7,6 +7,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <objc/runtime.h>
+#import <os/log.h>
 #import <string.h>
 
 // MARK: - Video Delegate Proxy
@@ -299,6 +300,160 @@ static OSStatus hooked_AudioUnitRender(AudioUnit inUnit,
     return st;
 }
 
+// MARK: - TikTok LIVE 1080p Unlock Hooks (scoped strictly to /room/pre_schedule_stream/)
+
+static NSString *const kVCamSpoofDeviceType = @"iPhone15,2";
+static NSString *const kVCamSpoofDeviceTypeEncoded = @"iPhone15%2C2";
+
+static BOOL vcamIsPreScheduleStreamURL(id urlObj) {
+    if (![urlObj isKindOfClass:[NSString class]]) return NO;
+    return [(NSString *)urlObj containsString:@"pre_schedule_stream"];
+}
+
+static NSDictionary *vcamSpoofCommonParams(NSDictionary *params) {
+    if (![params isKindOfClass:[NSDictionary class]]) {
+        return @{ @"device_type": kVCamSpoofDeviceType };
+    }
+    NSMutableDictionary *mut = [params mutableCopy];
+    mut[@"device_type"] = kVCamSpoofDeviceType;
+    if (mut[@"device_model"]) {
+        mut[@"device_model"] = kVCamSpoofDeviceType;
+    }
+    return mut;
+}
+
+static NSString *vcamSpoofDeviceTypeInURL(NSString *urlStr) {
+    if (![urlStr isKindOfClass:[NSString class]]) return urlStr;
+    static NSRegularExpression *regex = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        regex = [NSRegularExpression regularExpressionWithPattern:@"([?&]device_type=)[^&]+"
+                                                          options:0
+                                                            error:nil];
+    });
+    if (!regex) return urlStr;
+    NSString *replacement = [NSString stringWithFormat:@"$1%@", kVCamSpoofDeviceTypeEncoded];
+    return [regex stringByReplacingMatchesInString:urlStr
+                                           options:0
+                                             range:NSMakeRange(0, urlStr.length)
+                                      withTemplate:replacement];
+}
+
+// 1. IESLiveHTTPClientWrapper -URLString:appendCommonParams:
+static NSString *(*orig_iesAppendCommonParams)(id, SEL, NSString *, NSDictionary *);
+static NSString *hooked_iesAppendCommonParams(id self, SEL _cmd, NSString *urlString, NSDictionary *commonParams) {
+    if (vcamIsPreScheduleStreamURL(urlString)) {
+        NSDictionary *spoofedParams = vcamSpoofCommonParams(commonParams);
+        NSString *res = orig_iesAppendCommonParams(self, _cmd, vcamSpoofDeviceTypeInURL(urlString), spoofedParams);
+        res = vcamSpoofDeviceTypeInURL(res);
+        os_log_error(OS_LOG_DEFAULT, "[VirtualCam][1080p] Rewrote pre_schedule_stream via IESLiveHTTPClientWrapper");
+        return res;
+    }
+    return orig_iesAppendCommonParams(self, _cmd, urlString, commonParams);
+}
+
+// 2. TTHTTPRequestSerializerBaseChromium & TTDefaultHTTPRequestSerializer
+typedef id (*TTSerializerURLReqIMP)(id, SEL, NSString *, NSDictionary *, id, NSString *, id, NSDictionary *);
+static TTSerializerURLReqIMP orig_ttChromiumURLReq = NULL;
+static TTSerializerURLReqIMP orig_ttDefaultURLReq = NULL;
+
+static id hooked_ttChromiumURLReq(id self, SEL _cmd, NSString *url, NSDictionary *headers, id params, NSString *method, id bodyBlock, NSDictionary *commonParams) {
+    if (vcamIsPreScheduleStreamURL(url)) {
+        os_log_error(OS_LOG_DEFAULT, "[VirtualCam][1080p] Rewrote pre_schedule_stream via TTHTTPRequestSerializerBaseChromium");
+        return orig_ttChromiumURLReq(self, _cmd, vcamSpoofDeviceTypeInURL(url), headers, params, method, bodyBlock, vcamSpoofCommonParams(commonParams));
+    }
+    return orig_ttChromiumURLReq(self, _cmd, url, headers, params, method, bodyBlock, commonParams);
+}
+
+static id hooked_ttDefaultURLReq(id self, SEL _cmd, NSString *url, NSDictionary *headers, id params, NSString *method, id bodyBlock, NSDictionary *commonParams) {
+    if (vcamIsPreScheduleStreamURL(url)) {
+        os_log_error(OS_LOG_DEFAULT, "[VirtualCam][1080p] Rewrote pre_schedule_stream via TTDefaultHTTPRequestSerializer");
+        return orig_ttDefaultURLReq(self, _cmd, vcamSpoofDeviceTypeInURL(url), headers, params, method, bodyBlock, vcamSpoofCommonParams(commonParams));
+    }
+    return orig_ttDefaultURLReq(self, _cmd, url, headers, params, method, bodyBlock, commonParams);
+}
+
+// 3. Force canGoLive1080p = YES on TTLHScheduleStreamData & LyraxGearScheduleData
+static BOOL hooked_canGoLive1080p_YES(id self, SEL _cmd) {
+    return YES;
+}
+
+// 4. Diagnostic log on TTLHScheduleStreamData -setResolutionListAll:
+static void (*orig_setResolutionListAll)(id, SEL, NSArray *);
+static void hooked_setResolutionListAll(id self, SEL _cmd, NSArray *list) {
+    os_log_error(OS_LOG_DEFAULT, "[VirtualCam][1080p] setResolutionListAll count=%lu", (unsigned long)list.count);
+    orig_setResolutionListAll(self, _cmd, list);
+}
+
+static BOOL gLive1080HooksInstalled = NO;
+
+static void installLive1080Hooks(void) {
+    if (gLive1080HooksInstalled) return;
+
+    int hookedCount = 0;
+
+    Class iesClientCls = NSClassFromString(@"IESLiveHTTPClientWrapper");
+    if (iesClientCls) {
+        Method m = class_getInstanceMethod(iesClientCls, NSSelectorFromString(@"URLString:appendCommonParams:"));
+        if (m && method_getImplementation(m) != (IMP)hooked_iesAppendCommonParams) {
+            orig_iesAppendCommonParams = (NSString *(*)(id, SEL, NSString *, NSDictionary *))method_getImplementation(m);
+            method_setImplementation(m, (IMP)hooked_iesAppendCommonParams);
+            hookedCount++;
+        }
+    }
+
+    SEL serSel = NSSelectorFromString(@"URLRequestWithURL:headerField:params:method:constructingBodyBlock:commonParams:");
+    Class chromiumSerCls = NSClassFromString(@"TTHTTPRequestSerializerBaseChromium");
+    if (chromiumSerCls) {
+        Method m = class_getInstanceMethod(chromiumSerCls, serSel);
+        if (m && method_getImplementation(m) != (IMP)hooked_ttChromiumURLReq) {
+            orig_ttChromiumURLReq = (TTSerializerURLReqIMP)method_getImplementation(m);
+            method_setImplementation(m, (IMP)hooked_ttChromiumURLReq);
+            hookedCount++;
+        }
+    }
+
+    Class defaultSerCls = NSClassFromString(@"TTDefaultHTTPRequestSerializer");
+    if (defaultSerCls) {
+        Method m = class_getInstanceMethod(defaultSerCls, serSel);
+        if (m && method_getImplementation(m) != (IMP)hooked_ttDefaultURLReq &&
+            method_getImplementation(m) != (IMP)hooked_ttChromiumURLReq) {
+            orig_ttDefaultURLReq = (TTSerializerURLReqIMP)method_getImplementation(m);
+            method_setImplementation(m, (IMP)hooked_ttDefaultURLReq);
+            hookedCount++;
+        }
+    }
+
+    Class ttlhSchedCls = NSClassFromString(@"TTLHScheduleStreamData");
+    if (ttlhSchedCls) {
+        Method m = class_getInstanceMethod(ttlhSchedCls, NSSelectorFromString(@"canGoLive1080p"));
+        if (m) {
+            method_setImplementation(m, (IMP)hooked_canGoLive1080p_YES);
+            hookedCount++;
+        }
+        Method mList = class_getInstanceMethod(ttlhSchedCls, NSSelectorFromString(@"setResolutionListAll:"));
+        if (mList && method_getImplementation(mList) != (IMP)hooked_setResolutionListAll) {
+            orig_setResolutionListAll = (void (*)(id, SEL, NSArray *))method_getImplementation(mList);
+            method_setImplementation(mList, (IMP)hooked_setResolutionListAll);
+            hookedCount++;
+        }
+    }
+
+    Class lyraxSchedCls = NSClassFromString(@"LyraxGearScheduleData");
+    if (lyraxSchedCls) {
+        Method m = class_getInstanceMethod(lyraxSchedCls, NSSelectorFromString(@"canGoLive1080p"));
+        if (m) {
+            method_setImplementation(m, (IMP)hooked_canGoLive1080p_YES);
+            hookedCount++;
+        }
+    }
+
+    if (hookedCount > 0) {
+        gLive1080HooksInstalled = YES;
+        os_log_error(OS_LOG_DEFAULT, "[VirtualCam][1080p] Installed %d LIVE 1080p hooks", hookedCount);
+    }
+}
+
 // MARK: - Installer
 
 @implementation VCamHooks
@@ -330,6 +485,14 @@ static OSStatus hooked_AudioUnitRender(AudioUnit inUnit,
         };
         rebind_symbols(rebs, 1);
         NSLog(@"[VirtualCam] Rebound AudioUnitRender");
+
+        // 4. Hook TikTok LIVE 1080p pre_schedule_stream & scheduleData
+        installLive1080Hooks();
+        if (!gLive1080HooksInstalled) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                installLive1080Hooks();
+            });
+        }
     });
 }
 

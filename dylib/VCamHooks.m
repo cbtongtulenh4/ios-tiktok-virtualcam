@@ -7,6 +7,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <os/log.h>
 #import <string.h>
 
@@ -302,22 +303,68 @@ static OSStatus hooked_AudioUnitRender(AudioUnit inUnit,
 
 // MARK: - TikTok LIVE 1080p Unlock Hooks (scoped strictly to /room/pre_schedule_stream/)
 
-static NSString *const kVCamSpoofDeviceType = @"iPhone15,2";
-static NSString *const kVCamSpoofDeviceTypeEncoded = @"iPhone15%2C2";
+static NSString *const kVCamSpoofDeviceType = @"iPhone16,2";        // iPhone 15 Pro Max
+static NSString *const kVCamSpoofDeviceTypeEncoded = @"iPhone16%2C2";
+static NSString *const kVCamSpoofResolution = @"1290*2796";
+
+static __thread BOOL tVCamSpoofPreSchedule = NO;
+
+static void vcamLog1080(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
+static void vcamLog1080(NSString *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+
+    os_log_error(OS_LOG_DEFAULT, "[VirtualCam][1080p] %{public}@", msg);
+
+    static dispatch_queue_t logQ = nil;
+    static NSString *logPath = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        logQ = dispatch_queue_create("com.vcam.1080log", DISPATCH_QUEUE_SERIAL);
+        logPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"vcam_1080p.log"];
+    });
+    NSString *line = [NSString stringWithFormat:@"%.3f %@\n", [[NSDate date] timeIntervalSince1970], msg];
+    dispatch_async(logQ, ^{
+        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:logPath]) {
+            [data writeToFile:logPath atomically:YES];
+        } else {
+            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:logPath];
+            if (fh) {
+                [fh seekToEndOfFile];
+                [fh writeData:data];
+                [fh closeFile];
+            }
+        }
+    });
+}
 
 static BOOL vcamIsPreScheduleStreamURL(id urlObj) {
-    if (![urlObj isKindOfClass:[NSString class]]) return NO;
-    return [(NSString *)urlObj containsString:@"pre_schedule_stream"];
+    if ([urlObj isKindOfClass:[NSString class]]) {
+        return [(NSString *)urlObj containsString:@"pre_schedule_stream"];
+    }
+    if ([urlObj isKindOfClass:[NSURL class]]) {
+        return [[(NSURL *)urlObj absoluteString] containsString:@"pre_schedule_stream"];
+    }
+    return NO;
 }
 
 static NSDictionary *vcamSpoofCommonParams(NSDictionary *params) {
     if (![params isKindOfClass:[NSDictionary class]]) {
-        return @{ @"device_type": kVCamSpoofDeviceType };
+        return @{
+            @"device_type": kVCamSpoofDeviceType,
+            @"resolution": kVCamSpoofResolution
+        };
     }
     NSMutableDictionary *mut = [params mutableCopy];
     mut[@"device_type"] = kVCamSpoofDeviceType;
     if (mut[@"device_model"]) {
         mut[@"device_model"] = kVCamSpoofDeviceType;
+    }
+    if (mut[@"resolution"]) {
+        mut[@"resolution"] = kVCamSpoofResolution;
     }
     return mut;
 }
@@ -339,49 +386,102 @@ static NSString *vcamSpoofDeviceTypeInURL(NSString *urlStr) {
                                       withTemplate:replacement];
 }
 
-// 1. IESLiveHTTPClientWrapper -URLString:appendCommonParams:
-static NSString *(*orig_iesAppendCommonParams)(id, SEL, NSString *, NSDictionary *);
-static NSString *hooked_iesAppendCommonParams(id self, SEL _cmd, NSString *urlString, NSDictionary *commonParams) {
-    if (vcamIsPreScheduleStreamURL(urlString)) {
-        NSDictionary *spoofedParams = vcamSpoofCommonParams(commonParams);
-        NSString *res = orig_iesAppendCommonParams(self, _cmd, vcamSpoofDeviceTypeInURL(urlString), spoofedParams);
-        res = vcamSpoofDeviceTypeInURL(res);
-        os_log_error(OS_LOG_DEFAULT, "[VirtualCam][1080p] Rewrote pre_schedule_stream via IESLiveHTTPClientWrapper");
-        return res;
+// 1. IESLiveHTTPClientWrapper -requestWithParamsModel: & -commonParameters
+static id (*orig_iesRequestWithParamsModel)(id, SEL, id);
+static id hooked_iesRequestWithParamsModel(id self, SEL _cmd, id model) {
+    SEL urlSel = NSSelectorFromString(@"url");
+    id urlObj = (model && [model respondsToSelector:urlSel]) ? ((id (*)(id, SEL))objc_msgSend)(model, urlSel) : nil;
+    if (vcamIsPreScheduleStreamURL(urlObj)) {
+        BOOL prev = tVCamSpoofPreSchedule;
+        tVCamSpoofPreSchedule = YES;
+        id ret = orig_iesRequestWithParamsModel(self, _cmd, model);
+        tVCamSpoofPreSchedule = prev;
+        id finalUrl = [model respondsToSelector:urlSel] ? ((id (*)(id, SEL))objc_msgSend)(model, urlSel) : nil;
+        vcamLog1080(@"IESLiveHTTPClientWrapper requestWithParamsModel rewritten -> %@", finalUrl);
+        return ret;
     }
-    return orig_iesAppendCommonParams(self, _cmd, urlString, commonParams);
+    return orig_iesRequestWithParamsModel(self, _cmd, model);
+}
+
+static NSDictionary *(*orig_iesCommonParameters)(id, SEL);
+static NSDictionary *hooked_iesCommonParameters(id self, SEL _cmd) {
+    NSDictionary *params = orig_iesCommonParameters(self, _cmd);
+    if (tVCamSpoofPreSchedule) {
+        return vcamSpoofCommonParams(params);
+    }
+    return params;
 }
 
 // 2. TTHTTPRequestSerializerBaseChromium & TTDefaultHTTPRequestSerializer
-typedef id (*TTSerializerURLReqIMP)(id, SEL, NSString *, NSDictionary *, id, NSString *, id, NSDictionary *);
-static TTSerializerURLReqIMP orig_ttChromiumURLReq = NULL;
-static TTSerializerURLReqIMP orig_ttDefaultURLReq = NULL;
+//    -URLRequestWithRequestModel:commonParams:
+typedef id (*TTSerializerReqModelIMP)(id, SEL, id, NSDictionary *);
+static TTSerializerReqModelIMP orig_ttChromiumReqModel = NULL;
+static TTSerializerReqModelIMP orig_ttDefaultReqModel = NULL;
 
-static id hooked_ttChromiumURLReq(id self, SEL _cmd, NSString *url, NSDictionary *headers, id params, NSString *method, id bodyBlock, NSDictionary *commonParams) {
-    if (vcamIsPreScheduleStreamURL(url)) {
-        os_log_error(OS_LOG_DEFAULT, "[VirtualCam][1080p] Rewrote pre_schedule_stream via TTHTTPRequestSerializerBaseChromium");
-        return orig_ttChromiumURLReq(self, _cmd, vcamSpoofDeviceTypeInURL(url), headers, params, method, bodyBlock, vcamSpoofCommonParams(commonParams));
+static void vcamSpoofRequestModelIfNeeded(id reqModel, NSDictionary *__autoreleasing *ioCommonParams, const char *tag) {
+    SEL urlSel = NSSelectorFromString(@"url");
+    SEL setUrlSel = NSSelectorFromString(@"setUrl:");
+    id urlObj = (reqModel && [reqModel respondsToSelector:urlSel]) ? ((id (*)(id, SEL))objc_msgSend)(reqModel, urlSel) : nil;
+    if (tVCamSpoofPreSchedule || vcamIsPreScheduleStreamURL(urlObj)) {
+        if ([urlObj isKindOfClass:[NSString class]] && [reqModel respondsToSelector:setUrlSel]) {
+            NSString *patched = vcamSpoofDeviceTypeInURL((NSString *)urlObj);
+            ((void (*)(id, SEL, id))objc_msgSend)(reqModel, setUrlSel, patched);
+        }
+        if (ioCommonParams) {
+            *ioCommonParams = vcamSpoofCommonParams(*ioCommonParams);
+        }
+        vcamLog1080(@"Rewrote pre_schedule_stream via %s (RequestModel)", tag);
     }
-    return orig_ttChromiumURLReq(self, _cmd, url, headers, params, method, bodyBlock, commonParams);
 }
 
-static id hooked_ttDefaultURLReq(id self, SEL _cmd, NSString *url, NSDictionary *headers, id params, NSString *method, id bodyBlock, NSDictionary *commonParams) {
-    if (vcamIsPreScheduleStreamURL(url)) {
-        os_log_error(OS_LOG_DEFAULT, "[VirtualCam][1080p] Rewrote pre_schedule_stream via TTDefaultHTTPRequestSerializer");
-        return orig_ttDefaultURLReq(self, _cmd, vcamSpoofDeviceTypeInURL(url), headers, params, method, bodyBlock, vcamSpoofCommonParams(commonParams));
-    }
-    return orig_ttDefaultURLReq(self, _cmd, url, headers, params, method, bodyBlock, commonParams);
+static id hooked_ttChromiumReqModel(id self, SEL _cmd, id reqModel, NSDictionary *commonParams) {
+    vcamSpoofRequestModelIfNeeded(reqModel, &commonParams, "TTHTTPRequestSerializerBaseChromium");
+    return orig_ttChromiumReqModel(self, _cmd, reqModel, commonParams);
 }
 
-// 3. Force canGoLive1080p = YES on TTLHScheduleStreamData & LyraxGearScheduleData
+static id hooked_ttDefaultReqModel(id self, SEL _cmd, id reqModel, NSDictionary *commonParams) {
+    vcamSpoofRequestModelIfNeeded(reqModel, &commonParams, "TTDefaultHTTPRequestSerializer");
+    return orig_ttDefaultReqModel(self, _cmd, reqModel, commonParams);
+}
+
+// 3. 7-arg bypassXWwwFormUrlencoded serializer variant
+typedef id (*TTSerializerURLReq7IMP)(id, SEL, NSString *, NSDictionary *, id, NSString *, id, NSDictionary *, BOOL);
+static TTSerializerURLReq7IMP orig_ttChromiumURLReq7 = NULL;
+static TTSerializerURLReq7IMP orig_ttDefaultURLReq7 = NULL;
+
+static id hooked_ttChromiumURLReq7(id self, SEL _cmd, NSString *url, NSDictionary *headers, id params, NSString *method, id bodyBlock, NSDictionary *commonParams, BOOL bypass) {
+    if (tVCamSpoofPreSchedule || vcamIsPreScheduleStreamURL(url)) {
+        vcamLog1080(@"Rewrote pre_schedule_stream via TTHTTPRequestSerializerBaseChromium (7-arg)");
+        return orig_ttChromiumURLReq7(self, _cmd, vcamSpoofDeviceTypeInURL(url), headers, params, method, bodyBlock, vcamSpoofCommonParams(commonParams), bypass);
+    }
+    return orig_ttChromiumURLReq7(self, _cmd, url, headers, params, method, bodyBlock, commonParams, bypass);
+}
+
+static id hooked_ttDefaultURLReq7(id self, SEL _cmd, NSString *url, NSDictionary *headers, id params, NSString *method, id bodyBlock, NSDictionary *commonParams, BOOL bypass) {
+    if (tVCamSpoofPreSchedule || vcamIsPreScheduleStreamURL(url)) {
+        vcamLog1080(@"Rewrote pre_schedule_stream via TTDefaultHTTPRequestSerializer (7-arg)");
+        return orig_ttDefaultURLReq7(self, _cmd, vcamSpoofDeviceTypeInURL(url), headers, params, method, bodyBlock, vcamSpoofCommonParams(commonParams), bypass);
+    }
+    return orig_ttDefaultURLReq7(self, _cmd, url, headers, params, method, bodyBlock, commonParams, bypass);
+}
+
+// 4. Force canGoLive1080p = YES on TTLHScheduleStreamData & LyraxGearScheduleData
 static BOOL hooked_canGoLive1080p_YES(id self, SEL _cmd) {
     return YES;
 }
 
-// 4. Diagnostic log on TTLHScheduleStreamData -setResolutionListAll:
+// 5. Diagnostic log on TTLHScheduleStreamData -setResolutionListAll:
 static void (*orig_setResolutionListAll)(id, SEL, NSArray *);
 static void hooked_setResolutionListAll(id self, SEL _cmd, NSArray *list) {
-    os_log_error(OS_LOG_DEFAULT, "[VirtualCam][1080p] setResolutionListAll count=%lu", (unsigned long)list.count);
+    NSMutableArray *desc = [NSMutableArray array];
+    SEL resSel = NSSelectorFromString(@"resolution");
+    SEL titleSel = NSSelectorFromString(@"title");
+    for (id item in list) {
+        NSInteger res = [item respondsToSelector:resSel] ? ((NSInteger (*)(id, SEL))objc_msgSend)(item, resSel) : -1;
+        id title = [item respondsToSelector:titleSel] ? ((id (*)(id, SEL))objc_msgSend)(item, titleSel) : @"";
+        [desc addObject:[NSString stringWithFormat:@"%ld(%@)", (long)res, title ?: @""]];
+    }
+    vcamLog1080(@"setResolutionListAll count=%lu items=[%@]", (unsigned long)list.count, [desc componentsJoinedByString:@", "]);
     orig_setResolutionListAll(self, _cmd, list);
 }
 
@@ -394,32 +494,53 @@ static void installLive1080Hooks(void) {
 
     Class iesClientCls = NSClassFromString(@"IESLiveHTTPClientWrapper");
     if (iesClientCls) {
-        Method m = class_getInstanceMethod(iesClientCls, NSSelectorFromString(@"URLString:appendCommonParams:"));
-        if (m && method_getImplementation(m) != (IMP)hooked_iesAppendCommonParams) {
-            orig_iesAppendCommonParams = (NSString *(*)(id, SEL, NSString *, NSDictionary *))method_getImplementation(m);
-            method_setImplementation(m, (IMP)hooked_iesAppendCommonParams);
+        Method mReq = class_getInstanceMethod(iesClientCls, NSSelectorFromString(@"requestWithParamsModel:"));
+        if (mReq && method_getImplementation(mReq) != (IMP)hooked_iesRequestWithParamsModel) {
+            orig_iesRequestWithParamsModel = (id (*)(id, SEL, id))method_getImplementation(mReq);
+            method_setImplementation(mReq, (IMP)hooked_iesRequestWithParamsModel);
+            hookedCount++;
+        }
+        Method mCom = class_getInstanceMethod(iesClientCls, NSSelectorFromString(@"commonParameters"));
+        if (mCom && method_getImplementation(mCom) != (IMP)hooked_iesCommonParameters) {
+            orig_iesCommonParameters = (NSDictionary *(*)(id, SEL))method_getImplementation(mCom);
+            method_setImplementation(mCom, (IMP)hooked_iesCommonParameters);
             hookedCount++;
         }
     }
 
-    SEL serSel = NSSelectorFromString(@"URLRequestWithURL:headerField:params:method:constructingBodyBlock:commonParams:");
+    SEL reqModelSel = NSSelectorFromString(@"URLRequestWithRequestModel:commonParams:");
+    SEL urlReq7Sel = NSSelectorFromString(@"URLRequestWithURL:headerField:params:method:constructingBodyBlock:commonParams:bypassXWwwFormUrlencoded:");
+
     Class chromiumSerCls = NSClassFromString(@"TTHTTPRequestSerializerBaseChromium");
     if (chromiumSerCls) {
-        Method m = class_getInstanceMethod(chromiumSerCls, serSel);
-        if (m && method_getImplementation(m) != (IMP)hooked_ttChromiumURLReq) {
-            orig_ttChromiumURLReq = (TTSerializerURLReqIMP)method_getImplementation(m);
-            method_setImplementation(m, (IMP)hooked_ttChromiumURLReq);
+        Method m = class_getInstanceMethod(chromiumSerCls, reqModelSel);
+        if (m && method_getImplementation(m) != (IMP)hooked_ttChromiumReqModel) {
+            orig_ttChromiumReqModel = (TTSerializerReqModelIMP)method_getImplementation(m);
+            method_setImplementation(m, (IMP)hooked_ttChromiumReqModel);
+            hookedCount++;
+        }
+        Method m7 = class_getInstanceMethod(chromiumSerCls, urlReq7Sel);
+        if (m7 && method_getImplementation(m7) != (IMP)hooked_ttChromiumURLReq7) {
+            orig_ttChromiumURLReq7 = (TTSerializerURLReq7IMP)method_getImplementation(m7);
+            method_setImplementation(m7, (IMP)hooked_ttChromiumURLReq7);
             hookedCount++;
         }
     }
 
     Class defaultSerCls = NSClassFromString(@"TTDefaultHTTPRequestSerializer");
     if (defaultSerCls) {
-        Method m = class_getInstanceMethod(defaultSerCls, serSel);
-        if (m && method_getImplementation(m) != (IMP)hooked_ttDefaultURLReq &&
-            method_getImplementation(m) != (IMP)hooked_ttChromiumURLReq) {
-            orig_ttDefaultURLReq = (TTSerializerURLReqIMP)method_getImplementation(m);
-            method_setImplementation(m, (IMP)hooked_ttDefaultURLReq);
+        Method m = class_getInstanceMethod(defaultSerCls, reqModelSel);
+        if (m && method_getImplementation(m) != (IMP)hooked_ttDefaultReqModel &&
+            method_getImplementation(m) != (IMP)hooked_ttChromiumReqModel) {
+            orig_ttDefaultReqModel = (TTSerializerReqModelIMP)method_getImplementation(m);
+            method_setImplementation(m, (IMP)hooked_ttDefaultReqModel);
+            hookedCount++;
+        }
+        Method m7 = class_getInstanceMethod(defaultSerCls, urlReq7Sel);
+        if (m7 && method_getImplementation(m7) != (IMP)hooked_ttDefaultURLReq7 &&
+            method_getImplementation(m7) != (IMP)hooked_ttChromiumURLReq7) {
+            orig_ttDefaultURLReq7 = (TTSerializerURLReq7IMP)method_getImplementation(m7);
+            method_setImplementation(m7, (IMP)hooked_ttDefaultURLReq7);
             hookedCount++;
         }
     }
@@ -450,7 +571,7 @@ static void installLive1080Hooks(void) {
 
     if (hookedCount > 0) {
         gLive1080HooksInstalled = YES;
-        os_log_error(OS_LOG_DEFAULT, "[VirtualCam][1080p] Installed %d LIVE 1080p hooks", hookedCount);
+        vcamLog1080(@"Installed %d LIVE 1080p hooks (target=%@)", hookedCount, kVCamSpoofDeviceType);
     }
 }
 

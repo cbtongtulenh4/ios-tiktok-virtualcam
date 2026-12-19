@@ -189,7 +189,7 @@ static size_t vcamFindStartCode(const uint8_t *buf, size_t len, size_t start, si
     }
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        id comm = nil;
+        __block id comm = nil;
         dispatch_sync(self->_pumpQueue, ^{
             comm = self->_communicator;
         });
@@ -440,17 +440,16 @@ static size_t vcamFindStartCode(const uint8_t *buf, size_t len, size_t start, si
     if (srv.mode == VCamModePassthrough) return;
 
     // 20ms @ 48000 Hz, 2 channels, 16-bit signed integer interleaved = 960 frames = 3840 bytes
-    const NSUInteger frameCount = 960;
-    const UInt32 channels = 2;
-    const size_t pcmBytes = frameCount * channels * sizeof(int16_t);
+    enum { kGameAudioFrames = 960, kGameAudioChannels = 2 };
+    const size_t pcmBytes = kGameAudioFrames * kGameAudioChannels * sizeof(int16_t);
 
-    int16_t pcmBuf[frameCount * channels];
+    int16_t pcmBuf[kGameAudioFrames * kGameAudioChannels];
     VCamRingBuffer *ring = [VCamRingBuffer sharedBuffer];
     if (srv.audioEnabled && [ring isActive]) {
         [ring readInt16:pcmBuf
-             frameCount:frameCount
+             frameCount:kGameAudioFrames
        targetSampleRate:48000.0
-               channels:channels
+               channels:kGameAudioChannels
             interleaved:YES];
     } else {
         memset(pcmBuf, 0, pcmBytes);
@@ -466,7 +465,7 @@ static size_t vcamFindStartCode(const uint8_t *buf, size_t len, size_t start, si
     memset(&ah, 0, sizeof(ah));
     ah.dataLength     = (int32_t)pcmBytes;
     ah.sampleRate     = 48000;
-    ah.channels       = (int32_t)channels;
+    ah.channels       = kGameAudioChannels;
     ah.bitsPerChannel = 16;
     ah.bytesPerSample = 2;
     ah.timestamp      = nowUs;
@@ -475,10 +474,10 @@ static size_t vcamFindStartCode(const uint8_t *buf, size_t len, size_t start, si
     ah.asbd.mSampleRate       = 48000.0;
     ah.asbd.mFormatID         = kAudioFormatLinearPCM;
     ah.asbd.mFormatFlags      = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
-    ah.asbd.mBytesPerPacket   = channels * 2;
+    ah.asbd.mBytesPerPacket   = kGameAudioChannels * 2;
     ah.asbd.mFramesPerPacket  = 1;
-    ah.asbd.mBytesPerFrame    = channels * 2;
-    ah.asbd.mChannelsPerFrame = channels;
+    ah.asbd.mBytesPerFrame    = kGameAudioChannels * 2;
+    ah.asbd.mChannelsPerFrame = kGameAudioChannels;
     ah.asbd.mBitsPerChannel   = 16;
 
     NSMutableData *pkt = [NSMutableData dataWithCapacity:sizeof(ah) + pcmBytes];
@@ -511,19 +510,19 @@ static void (*orig_hubResumeLive)(id, SEL) = NULL;
 
 static BOOL hooked_commSetup(id self, SEL _cmd) {
     BOOL res = orig_commSetup ? orig_commSetup(self, _cmd) : YES;
-    vcamGameLog(@"IESLiveMTRoomExtensionCommunicatorImpl.setup -> %d (%p)", (int)res, self);
+    vcamGameLog(@"IESLiveMTRoomExtensionCommunicatorImpl.setup -> %d (%p)", (int)res, (__bridge void *)self);
     [[VCamGameBridge sharedBridge] _registerCommunicator:self];
     return res;
 }
 
 static void hooked_commListenClient(id self, SEL _cmd) {
-    vcamGameLog(@"IESLiveMTRoomExtensionCommunicatorImpl.listenClientConnection (%p)", self);
+    vcamGameLog(@"IESLiveMTRoomExtensionCommunicatorImpl.listenClientConnection (%p)", (__bridge void *)self);
     [[VCamGameBridge sharedBridge] _registerCommunicator:self];
     if (orig_commListenClient) orig_commListenClient(self, _cmd);
 }
 
 static void hooked_commCloseConnect(id self, SEL _cmd) {
-    vcamGameLog(@"IESLiveMTRoomExtensionCommunicatorImpl.closeConnect (%p)", self);
+    vcamGameLog(@"IESLiveMTRoomExtensionCommunicatorImpl.closeConnect (%p)", (__bridge void *)self);
     [[VCamGameBridge sharedBridge] _stopSessionWithReason:@"comm.closeConnect"];
     if (orig_commCloseConnect) orig_commCloseConnect(self, _cmd);
 }
@@ -534,13 +533,13 @@ static void hooked_commPassMessage(id self, SEL _cmd, id msg, NSInteger key) {
 }
 
 static void hooked_startFragPresent(id self, SEL _cmd, id room, id handler) {
-    vcamGameLog(@"IESLiveMTScreenshotStartFragment.presentScreenshotStartWithRoom: (%p)", self);
+    vcamGameLog(@"IESLiveMTScreenshotStartFragment.presentScreenshotStartWithRoom: (%p)", (__bridge void *)self);
     if (orig_startFragPresent) orig_startFragPresent(self, _cmd, room, handler);
     [[VCamGameBridge sharedBridge] _triggerSyntheticExtensionLaunchFromFragment:self];
 }
 
 static void hooked_hubListenStreamData(id self, SEL _cmd) {
-    vcamGameLog(@"IESLiveScreenshotHubImpl.listenStreamData (%p)", self);
+    vcamGameLog(@"IESLiveScreenshotHubImpl.listenStreamData (%p)", (__bridge void *)self);
     [[VCamGameBridge sharedBridge] _registerScreenshotHub:self];
     if (orig_hubListenStreamData) orig_hubListenStreamData(self, _cmd);
     // Also grab communicator from hub in case setup happened earlier
@@ -553,7 +552,7 @@ static void hooked_hubListenStreamData(id self, SEL _cmd) {
 }
 
 static void hooked_hubStartLiveSession(id self, SEL _cmd) {
-    vcamGameLog(@"IESLiveScreenshotHubImpl.startLiveSession (%p)", self);
+    vcamGameLog(@"IESLiveScreenshotHubImpl.startLiveSession (%p)", (__bridge void *)self);
     [[VCamGameBridge sharedBridge] _registerScreenshotHub:self];
     if (orig_hubStartLiveSession) orig_hubStartLiveSession(self, _cmd);
     SEL commSel = NSSelectorFromString(@"extensionCommunicator");
@@ -565,7 +564,7 @@ static void hooked_hubStartLiveSession(id self, SEL _cmd) {
 }
 
 static void hooked_hubStopLive(id self, SEL _cmd) {
-    vcamGameLog(@"IESLiveScreenshotHubImpl.stopLive (%p)", self);
+    vcamGameLog(@"IESLiveScreenshotHubImpl.stopLive (%p)", (__bridge void *)self);
     [[VCamGameBridge sharedBridge] _stopSessionWithReason:@"hub.stopLive"];
     if (orig_hubStopLive) orig_hubStopLive(self, _cmd);
 }

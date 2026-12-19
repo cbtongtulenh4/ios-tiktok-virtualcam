@@ -238,6 +238,19 @@ static OSStatus hooked_AudioUnitRender(AudioUnit inUnit,
     VCamServer *srv = [VCamServer sharedServer];
     [srv recordAudioUnitHit:asbd.mSampleRate channels:asbd.mChannelsPerFrame isFloat:isFloat];
 
+    // During Mobile Gaming LIVE, VCamGameBridge injects clean PC audio as App Audio.
+    // Mute the iPhone mic AudioUnit so it doesn't compete for VCamRingBuffer or leak room noise.
+    if ([[VCamGameBridge sharedBridge] gameLiveActive] &&
+        srv.audioEnabled &&
+        srv.mode != VCamModePassthrough) {
+        for (UInt32 i = 0; i < ioData->mNumberBuffers; i++) {
+            if (ioData->mBuffers[i].mData && ioData->mBuffers[i].mDataByteSize > 0) {
+                memset(ioData->mBuffers[i].mData, 0, ioData->mBuffers[i].mDataByteSize);
+            }
+        }
+        return st;
+    }
+
     VCamRingBuffer *ring = [VCamRingBuffer sharedBuffer];
     if (!srv.audioEnabled || srv.mode == VCamModePassthrough || ![ring isActive]) {
         return st;

@@ -294,7 +294,12 @@ static BOOL writeExact(int fd, const uint8_t *buf, size_t len) {
                 [gameBridge onH264AnnexB:payloadBuf length:length flags:hdr[1] ptsMs:ptsMs];
             } else if (pktType == VCAM_PKT_AUDIO_PCM) {
                 if (length >= 2) {
-                    [[VCamRingBuffer sharedBuffer] writeSamples:(const int16_t *)payloadBuf count:(length / 2)];
+                    VCamGameBridge *gameBridge = [VCamGameBridge sharedBridge];
+                    if (gameBridge.gameLiveActive) {
+                        [gameBridge onAudioPCM:(const int16_t *)payloadBuf count:(length / 2) ptsMs:ptsMs];
+                    } else {
+                        [[VCamRingBuffer sharedBuffer] writeSamples:(const int16_t *)payloadBuf count:(length / 2)];
+                    }
                 }
             } else if (pktType == VCAM_PKT_CONTROL && length > 0) {
                 [self _handleControlJSON:[NSData dataWithBytes:payloadBuf length:length]];

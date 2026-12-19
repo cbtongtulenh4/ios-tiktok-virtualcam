@@ -148,6 +148,11 @@ static size_t vcamFindStartCode(const uint8_t *buf, size_t len, size_t start, si
 
     NSData *_cachedSPS;        // with 4-byte 00 00 00 01 start code
     NSData *_cachedPPS;        // with 4-byte 00 00 00 01 start code
+
+    // Staging buffer for exact 960-sample (20ms @ 48kHz) mono->stereo PCM chunks
+    int16_t _audioStage[960];
+    NSUInteger _audioStageCount;
+    uint64_t _lastRealAudioUs;
 }
 
 + (instancetype)sharedBridge {
@@ -216,6 +221,8 @@ static size_t vcamFindStartCode(const uint8_t *buf, size_t len, size_t start, si
         self->_sessionStartUs = vcamNowUs();
         self->_lastVideoPtsUs = 0;
         self->_lastAudioPtsUs = 0;
+        self->_audioStageCount = 0;
+        self->_lastRealAudioUs = 0;
         self.gameLiveActive = YES;
         self.gameVideoSentCount = 0;
         self.gameAudioSentCount = 0;
@@ -406,21 +413,116 @@ static size_t vcamFindStartCode(const uint8_t *buf, size_t len, size_t start, si
     });
 }
 
-// MARK: - Audio Pump (20ms PCM Stereo 48kHz -> 80B Header + PCM)
+// MARK: - Audio Pump (Direct PC PCM -> 20ms Stereo 48kHz -> 80B Header + PCM)
 
+- (void)_sendStereoPCMChunkLocked:(const int16_t *)stereoBuf frameCount:(NSUInteger)frameCount isRealAudio:(BOOL)isRealAudio {
+    if (!_streamReady || _paused || !_communicator) return;
+
+    const int32_t channels = 2;
+    const size_t pcmBytes = frameCount * (size_t)channels * sizeof(int16_t);
+    const int64_t chunkDurUs = (int64_t)((frameCount * 1000000ULL) / 48000ULL); // 20000 us for 960 frames
+
+    int64_t nowUs = (int64_t)(vcamNowUs() - _sessionStartUs);
+    int64_t ptsUs;
+    if (_lastAudioPtsUs == 0 || llabs(nowUs - (_lastAudioPtsUs + chunkDurUs)) > 200000) {
+        ptsUs = nowUs;
+    } else {
+        ptsUs = _lastAudioPtsUs + chunkDurUs;
+    }
+    if (ptsUs <= _lastAudioPtsUs) {
+        ptsUs = _lastAudioPtsUs + chunkDurUs;
+    }
+    _lastAudioPtsUs = ptsUs;
+
+    VCamGameAudioHead ah;
+    memset(&ah, 0, sizeof(ah));
+    ah.dataLength     = (int32_t)pcmBytes;
+    ah.sampleRate     = 48000;
+    ah.channels       = channels;
+    ah.bitsPerChannel = 16;
+    ah.bytesPerSample = 2;
+    ah.timestamp      = ptsUs;
+    ah.audioType      = 1; // App Audio
+
+    ah.asbd.mSampleRate       = 48000.0;
+    ah.asbd.mFormatID         = kAudioFormatLinearPCM;
+    ah.asbd.mFormatFlags      = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+    ah.asbd.mBytesPerPacket   = (UInt32)(channels * 2);
+    ah.asbd.mFramesPerPacket  = 1;
+    ah.asbd.mBytesPerFrame    = (UInt32)(channels * 2);
+    ah.asbd.mChannelsPerFrame = (UInt32)channels;
+    ah.asbd.mBitsPerChannel   = 16;
+
+    NSMutableData *pkt = [NSMutableData dataWithCapacity:sizeof(ah) + pcmBytes];
+    [pkt appendBytes:&ah length:sizeof(ah)];
+    [pkt appendBytes:stereoBuf length:pcmBytes];
+
+    [self _deliverPacketDataLocked:pkt headType:2];
+
+    uint64_t cnt = ++self.gameAudioSentCount;
+    if (cnt == 1 || cnt % 250 == 0) {
+        vcamGameLog(@"Game Audio sent #%llu (bytes=%zu real=%d ptsUs=%lld)",
+                    cnt, pcmBytes, (int)isRealAudio, ptsUs);
+    }
+}
+
+- (void)onAudioPCM:(const int16_t *)monoSamples
+             count:(NSUInteger)sampleCount
+             ptsMs:(uint32_t)ptsMs {
+    if (!monoSamples || sampleCount == 0) return;
+    if (!self.gameLiveActive) return;
+
+    NSData *pcmCopy = [NSData dataWithBytes:monoSamples length:sampleCount * sizeof(int16_t)];
+
+    dispatch_async(_pumpQueue, ^{
+        if (!self->_streamReady || self->_paused || !self->_communicator) return;
+        VCamServer *srv = [VCamServer sharedServer];
+        if (!srv.audioEnabled || srv.mode == VCamModePassthrough) return;
+
+        self->_lastRealAudioUs = vcamNowUs();
+
+        const int16_t *src = (const int16_t *)pcmCopy.bytes;
+        NSUInteger remaining = pcmCopy.length / sizeof(int16_t);
+        NSUInteger offset = 0;
+
+        enum { kChunkFrames = 960 };
+        int16_t stereoBuf[kChunkFrames * 2];
+
+        while (remaining > 0) {
+            NSUInteger need = kChunkFrames - self->_audioStageCount;
+            NSUInteger take = (remaining < need) ? remaining : need;
+            memcpy(self->_audioStage + self->_audioStageCount, src + offset, take * sizeof(int16_t));
+            self->_audioStageCount += take;
+            offset += take;
+            remaining -= take;
+
+            if (self->_audioStageCount == kChunkFrames) {
+                for (NSUInteger i = 0; i < kChunkFrames; i++) {
+                    int16_t s = self->_audioStage[i];
+                    stereoBuf[i * 2]     = s;
+                    stereoBuf[i * 2 + 1] = s;
+                }
+                self->_audioStageCount = 0;
+                [self _sendStereoPCMChunkLocked:stereoBuf frameCount:kChunkFrames isRealAudio:YES];
+            }
+        }
+    });
+}
+
+// Lightweight silence keepalive ONLY when PC audio is idle (> 250ms without real PCM)
 - (void)_startAudioTimerLocked {
     [self _stopAudioTimerLocked];
 
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _pumpQueue);
     dispatch_source_set_timer(timer,
-                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)),
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_MSEC)),
                               (uint64_t)(20 * NSEC_PER_MSEC),
                               (uint64_t)(2 * NSEC_PER_MSEC));
     __weak typeof(self) weakSelf = self;
     dispatch_source_set_event_handler(timer, ^{
         __strong typeof(self) strongSelf = weakSelf;
         if (!strongSelf) return;
-        [strongSelf _pumpAudioChunkLocked];
+        [strongSelf _pumpSilenceIfIdleLocked];
     });
     _audioTimer = timer;
     dispatch_resume(timer);
@@ -433,64 +535,22 @@ static size_t vcamFindStartCode(const uint8_t *buf, size_t len, size_t start, si
     }
 }
 
-- (void)_pumpAudioChunkLocked {
+- (void)_pumpSilenceIfIdleLocked {
     if (!_streamReady || _paused || !_communicator) return;
 
     VCamServer *srv = [VCamServer sharedServer];
     if (srv.mode == VCamModePassthrough) return;
 
-    // 20ms @ 48000 Hz, 2 channels, 16-bit signed integer interleaved = 960 frames = 3840 bytes
-    enum { kGameAudioFrames = 960, kGameAudioChannels = 2 };
-    const size_t pcmBytes = kGameAudioFrames * kGameAudioChannels * sizeof(int16_t);
-
-    int16_t pcmBuf[kGameAudioFrames * kGameAudioChannels];
-    VCamRingBuffer *ring = [VCamRingBuffer sharedBuffer];
-    if (srv.audioEnabled && [ring isActive]) {
-        [ring readInt16:pcmBuf
-             frameCount:kGameAudioFrames
-       targetSampleRate:48000.0
-               channels:kGameAudioChannels
-            interleaved:YES];
-    } else {
-        memset(pcmBuf, 0, pcmBytes);
+    // If real PC PCM arrived within the last 250ms, do NOT inject silence!
+    uint64_t now = vcamNowUs();
+    if (_lastRealAudioUs > 0 && (now - _lastRealAudioUs) < 250000ULL) {
+        return;
     }
 
-    int64_t nowUs = (int64_t)(vcamNowUs() - _sessionStartUs);
-    if (nowUs <= _lastAudioPtsUs) {
-        nowUs = _lastAudioPtsUs + 20000;
-    }
-    _lastAudioPtsUs = nowUs;
-
-    VCamGameAudioHead ah;
-    memset(&ah, 0, sizeof(ah));
-    ah.dataLength     = (int32_t)pcmBytes;
-    ah.sampleRate     = 48000;
-    ah.channels       = kGameAudioChannels;
-    ah.bitsPerChannel = 16;
-    ah.bytesPerSample = 2;
-    ah.timestamp      = nowUs;
-    ah.audioType      = 1; // App Audio
-
-    ah.asbd.mSampleRate       = 48000.0;
-    ah.asbd.mFormatID         = kAudioFormatLinearPCM;
-    ah.asbd.mFormatFlags      = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
-    ah.asbd.mBytesPerPacket   = kGameAudioChannels * 2;
-    ah.asbd.mFramesPerPacket  = 1;
-    ah.asbd.mBytesPerFrame    = kGameAudioChannels * 2;
-    ah.asbd.mChannelsPerFrame = kGameAudioChannels;
-    ah.asbd.mBitsPerChannel   = 16;
-
-    NSMutableData *pkt = [NSMutableData dataWithCapacity:sizeof(ah) + pcmBytes];
-    [pkt appendBytes:&ah length:sizeof(ah)];
-    [pkt appendBytes:pcmBuf length:pcmBytes];
-
-    [self _deliverPacketDataLocked:pkt headType:2];
-
-    uint64_t cnt = ++self.gameAudioSentCount;
-    if (cnt == 1 || cnt % 250 == 0) {
-        vcamGameLog(@"Game Audio sent #%llu (bytes=%zu active=%d ptsUs=%lld)",
-                    cnt, pcmBytes, (int)[ring isActive], nowUs);
-    }
+    enum { kChunkFrames = 960 };
+    int16_t silence[kChunkFrames * 2];
+    memset(silence, 0, sizeof(silence));
+    [self _sendStereoPCMChunkLocked:silence frameCount:kChunkFrames isRealAudio:NO];
 }
 
 // MARK: - ObjC Swizzles

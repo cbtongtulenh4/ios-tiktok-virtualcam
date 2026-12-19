@@ -17,6 +17,11 @@ NS_ASSUME_NONNULL_BEGIN
                flags:(uint8_t)flags
                ptsMs:(uint32_t)ptsMs;
 
+/// Feed raw 48kHz mono s16le PCM samples received from PC (called by VCamServer during Game LIVE).
+- (void)onAudioPCM:(const int16_t *)monoSamples
+             count:(NSUInteger)sampleCount
+             ptsMs:(uint32_t)ptsMs;
+
 /// YES when TikTok Mobile Gaming LIVE session is currently active and receiving virtual stream.
 @property (atomic, readonly) BOOL gameLiveActive;
 @property (atomic, readonly) uint64_t gameVideoSentCount;

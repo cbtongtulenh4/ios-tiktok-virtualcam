@@ -17,6 +17,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// YES if a decoded frame is available and recent (< 3 seconds old).
 - (BOOL)hasFreshFrame;
 
+/// Decoded H.264 stream dimensions (from SPS), 0 until first SPS/PPS arrives.
+@property (atomic, readonly) int32_t videoWidth;
+@property (atomic, readonly) int32_t videoHeight;
+
 /// Render latest decoded frame directly into TikTok's existing CVPixelBuffer (in-place, preserving all attachments).
 /// Returns YES on success.
 - (BOOL)renderLatestFrameIntoPixelBuffer:(CVPixelBufferRef)dstBuf

@@ -16,6 +16,11 @@ static void VCamDecompressionCallback(void *decompressionOutputRefCon,
 - (void)_didDecodePixelBuffer:(CVPixelBufferRef)pixelBuffer;
 @end
 
+@interface VCamVideoDecoder ()
+@property (atomic, readwrite) int32_t videoWidth;
+@property (atomic, readwrite) int32_t videoHeight;
+@end
+
 @implementation VCamVideoDecoder {
     os_unfair_lock _frameLock;
     CVPixelBufferRef _latestFrame;
@@ -165,6 +170,11 @@ static void VCamDecompressionCallback(void *decompressionOutputRefCon,
     }
     _formatDesc = fmt;
     _decodeSession = session;
+    CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(fmt);
+    if (dims.width > 0 && dims.height > 0) {
+        self.videoWidth = dims.width;
+        self.videoHeight = dims.height;
+    }
     return YES;
 }
 

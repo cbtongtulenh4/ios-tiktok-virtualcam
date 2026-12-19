@@ -1,0 +1,634 @@
+#import "VCamGameBridge.h"
+#import "VCamServer.h"
+#import "VCamVideoDecoder.h"
+#import "VCamRingBuffer.h"
+#import "VCamProtocol.h"
+
+#import <AudioToolbox/AudioToolbox.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#import <mach/mach_time.h>
+#import <os/log.h>
+#import <string.h>
+
+// MARK: - Exact TikTok Binary Wire Structs (verified from MusicallyCore & AwemeBroadcastExtension)
+
+// Matches ObjC encoding {?=QCCCC} (16 bytes, passed in x4/x5 on arm64)
+typedef struct {
+    uint64_t length;
+    uint8_t  type;   // 0 = JSON control message, 1 = Encoded video, 2 = App audio PCM
+    uint8_t  pad1;
+    uint8_t  pad2;
+    uint8_t  pad3;
+} VCamLocalSocketHead;
+
+// Matches ObjC encoding {?=iiqqiiiiiiqi} (64 bytes)
+typedef struct {
+    int32_t dataLength;       // +0x00
+    int32_t videoFrameType;   // +0x04: 0 = IDR/I-frame, 1 = P-frame
+    int64_t timestamp;        // +0x08: PTS in microseconds
+    int64_t dts;              // +0x10: DTS in milliseconds
+    int32_t reserved0;        // +0x18
+    int32_t reserved1;        // +0x1C
+    int32_t reserved2;        // +0x20
+    int32_t reserved3;        // +0x24
+    int32_t width;            // +0x28
+    int32_t height;           // +0x2C
+    int64_t sendTimeMs;       // +0x30: epoch time in ms
+    int32_t codecType;        // +0x38: 1 = H.264 (AVC), 2 = HEVC
+    int32_t pad;              // +0x3C
+} VCamGameVideoHead;
+
+// Matches ObjC encoding {?=iiiiiqi{AudioStreamBasicDescription=dIIIIIIII}} (80 bytes)
+typedef struct {
+    int32_t dataLength;       // +0x00
+    int32_t sampleRate;       // +0x04
+    int32_t channels;         // +0x08
+    int32_t bitsPerChannel;   // +0x0C
+    int32_t bytesPerSample;   // +0x10
+    int32_t pad0;             // +0x14
+    int64_t timestamp;        // +0x18: PTS in microseconds
+    int32_t audioType;        // +0x20: 1 = App Audio
+    int32_t pad1;             // +0x24
+    AudioStreamBasicDescription asbd; // +0x28..+0x4F (40 bytes)
+} VCamGameAudioHead;
+
+_Static_assert(sizeof(VCamLocalSocketHead) == 16, "VCamLocalSocketHead must be 16 bytes");
+_Static_assert(sizeof(VCamGameVideoHead) == 64, "VCamGameVideoHead must be 64 bytes");
+_Static_assert(sizeof(VCamGameAudioHead) == 80, "VCamGameAudioHead must be 80 bytes");
+
+// MARK: - Diagnostic File Logger (/tmp/vcam_game.log)
+
+static void vcamGameLog(NSString *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:args];
+    va_end(args);
+
+    os_log_error(OS_LOG_DEFAULT, "[VCamGame] %{public}@", msg);
+
+    static dispatch_queue_t logQ = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        logQ = dispatch_queue_create("com.virtualcam.gamelog", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(logQ, ^{
+        NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"vcam_game.log"];
+        NSString *line = [NSString stringWithFormat:@"%.3f %@\n", CFAbsoluteTimeGetCurrent(), msg];
+        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+        if (!data) return;
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (fh) {
+            @try {
+                [fh seekToEndOfFile];
+                [fh writeData:data];
+                [fh closeFile];
+            } @catch (__unused NSException *ex) {}
+        } else {
+            [data writeToFile:path atomically:NO];
+        }
+    });
+}
+
+// MARK: - Monotonic Microsecond Clock
+
+static uint64_t vcamNowUs(void) {
+    static mach_timebase_info_data_t tb = {0, 0};
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        mach_timebase_info(&tb);
+    });
+    uint64_t t = mach_absolute_time();
+    return (t * tb.numer) / (tb.denom * 1000ULL);
+}
+
+static int64_t vcamEpochMs(void) {
+    return (int64_t)(CFAbsoluteTimeGetCurrent() * 1000.0 + 978307200000.0);
+}
+
+// MARK: - Annex-B NALU Helper
+
+static size_t vcamFindStartCode(const uint8_t *buf, size_t len, size_t start, size_t *scLenOut) {
+    for (size_t i = start; i + 3 <= len; i++) {
+        if (buf[i] == 0 && buf[i + 1] == 0) {
+            if (buf[i + 2] == 1) {
+                if (scLenOut) *scLenOut = 3;
+                return i;
+            }
+            if (i + 3 < len && buf[i + 2] == 0 && buf[i + 3] == 1) {
+                if (scLenOut) *scLenOut = 4;
+                return i;
+            }
+        }
+    }
+    return SIZE_MAX;
+}
+
+// MARK: - Bridge State
+
+@interface VCamGameBridge ()
+@property (atomic, readwrite) BOOL gameLiveActive;
+@property (atomic, readwrite) uint64_t gameVideoSentCount;
+@property (atomic, readwrite) uint64_t gameAudioSentCount;
+@end
+
+@implementation VCamGameBridge {
+    dispatch_queue_t _pumpQueue;
+    dispatch_source_t _audioTimer;
+
+    __weak id _communicator;   // IESLiveMTRoomExtensionCommunicatorImpl
+    __weak id _screenshotHub;  // IESLiveScreenshotHubImpl
+
+    BOOL _streamReady;
+    BOOL _paused;
+    BOOL _sentFirstKeyframe;
+    uint64_t _sessionStartUs;
+    int64_t _lastVideoPtsUs;
+    int64_t _lastAudioPtsUs;
+
+    NSData *_cachedSPS;        // with 4-byte 00 00 00 01 start code
+    NSData *_cachedPPS;        // with 4-byte 00 00 00 01 start code
+}
+
++ (instancetype)sharedBridge {
+    static VCamGameBridge *instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[VCamGameBridge alloc] init];
+    });
+    return instance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _pumpQueue = dispatch_queue_create("com.virtualcam.gamebridge", DISPATCH_QUEUE_SERIAL);
+    }
+    return self;
+}
+
+- (void)_registerCommunicator:(id)comm {
+    if (!comm) return;
+    dispatch_async(_pumpQueue, ^{
+        self->_communicator = comm;
+    });
+}
+
+- (void)_registerScreenshotHub:(id)hub {
+    if (!hub) return;
+    dispatch_async(_pumpQueue, ^{
+        self->_screenshotHub = hub;
+    });
+}
+
+- (void)_triggerSyntheticExtensionLaunchFromFragment:(id)startFragment {
+    VCamServer *srv = [VCamServer sharedServer];
+    if (srv.mode == VCamModePassthrough) {
+        vcamGameLog(@"Skip synthetic launch: VCamModePassthrough");
+        return;
+    }
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        id comm = nil;
+        dispatch_sync(self->_pumpQueue, ^{
+            comm = self->_communicator;
+        });
+        if (!comm) {
+            vcamGameLog(@"Synthetic launch aborted: communicator is nil");
+            return;
+        }
+
+        SEL handleSel = NSSelectorFromString(@"handleListenMessageWithKey:messageInfo:");
+        if ([comm respondsToSelector:handleSel]) {
+            vcamGameLog(@"Injecting synthetic Extension Launched (key=1) into %@", NSStringFromClass([comm class]));
+            ((void (*)(id, SEL, id, id))objc_msgSend)(comm, handleSel, @(1), nil);
+        } else {
+            vcamGameLog(@"Communicator does not respond to handleListenMessageWithKey:messageInfo:");
+        }
+    });
+}
+
+- (void)_startSessionWithReason:(NSString *)reason {
+    dispatch_async(_pumpQueue, ^{
+        self->_streamReady = YES;
+        self->_paused = NO;
+        self->_sentFirstKeyframe = NO;
+        self->_sessionStartUs = vcamNowUs();
+        self->_lastVideoPtsUs = 0;
+        self->_lastAudioPtsUs = 0;
+        self.gameLiveActive = YES;
+        self.gameVideoSentCount = 0;
+        self.gameAudioSentCount = 0;
+        vcamGameLog(@"Game LIVE pump STARTED (%@) comm=%@ hub=%@",
+                    reason, self->_communicator ? @"YES" : @"NO", self->_screenshotHub ? @"YES" : @"NO");
+        [self _startAudioTimerLocked];
+    });
+}
+
+- (void)_stopSessionWithReason:(NSString *)reason {
+    dispatch_async(_pumpQueue, ^{
+        BOOL wasActive = self.gameLiveActive;
+        self->_streamReady = NO;
+        self->_paused = NO;
+        self->_sentFirstKeyframe = NO;
+        self.gameLiveActive = NO;
+        [self _stopAudioTimerLocked];
+        if (wasActive) {
+            vcamGameLog(@"Game LIVE pump STOPPED (%@) videoSent=%llu audioSent=%llu",
+                        reason, self.gameVideoSentCount, self.gameAudioSentCount);
+        }
+    });
+}
+
+- (void)_setPaused:(BOOL)paused {
+    dispatch_async(_pumpQueue, ^{
+        self->_paused = paused;
+        if (!paused) {
+            self->_sentFirstKeyframe = NO;
+        }
+        vcamGameLog(@"Game LIVE paused=%d", (int)paused);
+    });
+}
+
+// MARK: - Deliver Packet to IESLiveMTRoomExtensionCommunicatorImpl
+
+- (void)_deliverPacketDataLocked:(NSData *)pktData headType:(uint8_t)headType {
+    id comm = _communicator;
+    if (!comm || !pktData || pktData.length == 0) return;
+
+    SEL recvSel = NSSelectorFromString(@"localSocket:didReceiveData:head:");
+    if (![comm respondsToSelector:recvSel]) return;
+
+    id sock = nil;
+    SEL srvSockSel = NSSelectorFromString(@"serverSocket");
+    if ([comm respondsToSelector:srvSockSel]) {
+        sock = ((id (*)(id, SEL))objc_msgSend)(comm, srvSockSel);
+    }
+    if (!sock) {
+        SEL srvSock2Sel = NSSelectorFromString(@"serverSocket2");
+        if ([comm respondsToSelector:srvSock2Sel]) {
+            sock = ((id (*)(id, SEL))objc_msgSend)(comm, srvSock2Sel);
+        }
+    }
+    if (!sock) {
+        sock = comm; // non-nil sentinel
+    }
+
+    VCamLocalSocketHead sh;
+    sh.length = (uint64_t)pktData.length;
+    sh.type   = headType;
+    sh.pad1   = 0;
+    sh.pad2   = 0;
+    sh.pad3   = 0;
+
+    ((void (*)(id, SEL, id, id, VCamLocalSocketHead))objc_msgSend)(comm, recvSel, sock, pktData, sh);
+}
+
+// MARK: - Video Pump (H.264 Annex-B -> 64B Header + Annex-B)
+
+- (void)onH264AnnexB:(const uint8_t *)data
+              length:(size_t)length
+               flags:(uint8_t)flags
+               ptsMs:(uint32_t)ptsMs {
+    if (!data || length < 4) return;
+
+    // Copy payload so we can inspect/forward asynchronously on _pumpQueue
+    NSData *rawCopy = [NSData dataWithBytes:data length:length];
+
+    dispatch_async(_pumpQueue, ^{
+        const uint8_t *bytes = (const uint8_t *)rawCopy.bytes;
+        size_t len = rawCopy.length;
+
+        BOOL hasSPS = NO;
+        BOOL hasPPS = NO;
+        BOOL hasIDR = ((flags & VCAM_FLAG_KEYFRAME) != 0);
+        BOOL hasSlice = NO;
+
+        size_t pos = 0;
+        while (pos < len) {
+            size_t scLen = 0;
+            size_t scPos = vcamFindStartCode(bytes, len, pos, &scLen);
+            if (scPos == SIZE_MAX) break;
+            size_t naluStart = scPos + scLen;
+            size_t nextScLen = 0;
+            size_t nextSc = vcamFindStartCode(bytes, len, naluStart, &nextScLen);
+            size_t naluEnd = (nextSc == SIZE_MAX) ? len : nextSc;
+
+            if (naluEnd > naluStart) {
+                uint8_t nalType = bytes[naluStart] & 0x1F;
+                if (nalType == 7) {
+                    hasSPS = YES;
+                    NSMutableData *d = [NSMutableData dataWithCapacity:4 + (naluEnd - naluStart)];
+                    static const uint8_t sc4[4] = {0, 0, 0, 1};
+                    [d appendBytes:sc4 length:4];
+                    [d appendBytes:bytes + naluStart length:(naluEnd - naluStart)];
+                    self->_cachedSPS = d;
+                } else if (nalType == 8) {
+                    hasPPS = YES;
+                    NSMutableData *d = [NSMutableData dataWithCapacity:4 + (naluEnd - naluStart)];
+                    static const uint8_t sc4[4] = {0, 0, 0, 1};
+                    [d appendBytes:sc4 length:4];
+                    [d appendBytes:bytes + naluStart length:(naluEnd - naluStart)];
+                    self->_cachedPPS = d;
+                } else if (nalType == 5) {
+                    hasIDR = YES;
+                    hasSlice = YES;
+                } else if (nalType == 1) {
+                    hasSlice = YES;
+                }
+            }
+            pos = naluEnd;
+        }
+
+        if (!self->_streamReady || self->_paused || !self->_communicator) {
+            return;
+        }
+        if ([VCamServer sharedServer].mode != VCamModeStream) {
+            return;
+        }
+        if (!hasSlice) {
+            return;
+        }
+
+        if (!self->_sentFirstKeyframe) {
+            if (!hasIDR) {
+                return; // Wait for first IDR keyframe
+            }
+            self->_sentFirstKeyframe = YES;
+            vcamGameLog(@"Pushing FIRST IDR keyframe to Game LIVE (len=%zu hasSPS=%d hasPPS=%d)",
+                        len, (int)hasSPS, (int)hasPPS);
+        }
+
+        // Build final H.264 payload (prepend cached SPS/PPS on IDR if missing)
+        NSMutableData *h264Payload = nil;
+        if (hasIDR && (!hasSPS || !hasPPS) && self->_cachedSPS && self->_cachedPPS) {
+            h264Payload = [NSMutableData dataWithCapacity:self->_cachedSPS.length + self->_cachedPPS.length + len];
+            if (!hasSPS) [h264Payload appendData:self->_cachedSPS];
+            if (!hasPPS) [h264Payload appendData:self->_cachedPPS];
+            [h264Payload appendData:rawCopy];
+        }
+
+        const void *vBytes = h264Payload ? h264Payload.bytes : rawCopy.bytes;
+        size_t vLen = h264Payload ? h264Payload.length : rawCopy.length;
+
+        int64_t nowUs = (int64_t)(vcamNowUs() - self->_sessionStartUs);
+        if (nowUs <= self->_lastVideoPtsUs) {
+            nowUs = self->_lastVideoPtsUs + 1000;
+        }
+        self->_lastVideoPtsUs = nowUs;
+
+        VCamVideoDecoder *dec = [VCamVideoDecoder sharedDecoder];
+        int32_t w = (dec.videoWidth > 0) ? (int32_t)dec.videoWidth : 1280;
+        int32_t h = (dec.videoHeight > 0) ? (int32_t)dec.videoHeight : 720;
+
+        VCamGameVideoHead vh;
+        memset(&vh, 0, sizeof(vh));
+        vh.dataLength     = (int32_t)vLen;
+        vh.videoFrameType = hasIDR ? 0 : 1;  // 0 = IDR/I-frame, 1 = P-frame
+        vh.timestamp      = nowUs;           // microseconds
+        vh.dts            = nowUs / 1000;    // milliseconds
+        vh.width          = w;
+        vh.height         = h;
+        vh.sendTimeMs     = vcamEpochMs();
+        vh.codecType      = 1;               // 1 = H.264 (AVC)
+
+        NSMutableData *pkt = [NSMutableData dataWithCapacity:sizeof(vh) + vLen];
+        [pkt appendBytes:&vh length:sizeof(vh)];
+        [pkt appendBytes:vBytes length:vLen];
+
+        [self _deliverPacketDataLocked:pkt headType:1];
+
+        uint64_t cnt = ++self.gameVideoSentCount;
+        if (cnt == 1 || cnt % 150 == 0) {
+            vcamGameLog(@"Game Video sent #%llu (%dx%d idr=%d bytes=%zu ptsUs=%lld)",
+                        cnt, w, h, (int)hasIDR, vLen, nowUs);
+        }
+    });
+}
+
+// MARK: - Audio Pump (20ms PCM Stereo 48kHz -> 80B Header + PCM)
+
+- (void)_startAudioTimerLocked {
+    [self _stopAudioTimerLocked];
+
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _pumpQueue);
+    dispatch_source_set_timer(timer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)),
+                              (uint64_t)(20 * NSEC_PER_MSEC),
+                              (uint64_t)(2 * NSEC_PER_MSEC));
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(timer, ^{
+        __strong typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf _pumpAudioChunkLocked];
+    });
+    _audioTimer = timer;
+    dispatch_resume(timer);
+}
+
+- (void)_stopAudioTimerLocked {
+    if (_audioTimer) {
+        dispatch_source_cancel(_audioTimer);
+        _audioTimer = nil;
+    }
+}
+
+- (void)_pumpAudioChunkLocked {
+    if (!_streamReady || _paused || !_communicator) return;
+
+    VCamServer *srv = [VCamServer sharedServer];
+    if (srv.mode == VCamModePassthrough) return;
+
+    // 20ms @ 48000 Hz, 2 channels, 16-bit signed integer interleaved = 960 frames = 3840 bytes
+    const NSUInteger frameCount = 960;
+    const UInt32 channels = 2;
+    const size_t pcmBytes = frameCount * channels * sizeof(int16_t);
+
+    int16_t pcmBuf[frameCount * channels];
+    VCamRingBuffer *ring = [VCamRingBuffer sharedBuffer];
+    if (srv.audioEnabled && [ring isActive]) {
+        [ring readInt16:pcmBuf
+             frameCount:frameCount
+       targetSampleRate:48000.0
+               channels:channels
+            interleaved:YES];
+    } else {
+        memset(pcmBuf, 0, pcmBytes);
+    }
+
+    int64_t nowUs = (int64_t)(vcamNowUs() - _sessionStartUs);
+    if (nowUs <= _lastAudioPtsUs) {
+        nowUs = _lastAudioPtsUs + 20000;
+    }
+    _lastAudioPtsUs = nowUs;
+
+    VCamGameAudioHead ah;
+    memset(&ah, 0, sizeof(ah));
+    ah.dataLength     = (int32_t)pcmBytes;
+    ah.sampleRate     = 48000;
+    ah.channels       = (int32_t)channels;
+    ah.bitsPerChannel = 16;
+    ah.bytesPerSample = 2;
+    ah.timestamp      = nowUs;
+    ah.audioType      = 1; // App Audio
+
+    ah.asbd.mSampleRate       = 48000.0;
+    ah.asbd.mFormatID         = kAudioFormatLinearPCM;
+    ah.asbd.mFormatFlags      = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+    ah.asbd.mBytesPerPacket   = channels * 2;
+    ah.asbd.mFramesPerPacket  = 1;
+    ah.asbd.mBytesPerFrame    = channels * 2;
+    ah.asbd.mChannelsPerFrame = channels;
+    ah.asbd.mBitsPerChannel   = 16;
+
+    NSMutableData *pkt = [NSMutableData dataWithCapacity:sizeof(ah) + pcmBytes];
+    [pkt appendBytes:&ah length:sizeof(ah)];
+    [pkt appendBytes:pcmBuf length:pcmBytes];
+
+    [self _deliverPacketDataLocked:pkt headType:2];
+
+    uint64_t cnt = ++self.gameAudioSentCount;
+    if (cnt == 1 || cnt % 250 == 0) {
+        vcamGameLog(@"Game Audio sent #%llu (bytes=%zu active=%d ptsUs=%lld)",
+                    cnt, pcmBytes, (int)[ring isActive], nowUs);
+    }
+}
+
+// MARK: - ObjC Swizzles
+
+static BOOL (*orig_commSetup)(id, SEL) = NULL;
+static void (*orig_commListenClient)(id, SEL) = NULL;
+static void (*orig_commCloseConnect)(id, SEL) = NULL;
+static void (*orig_commPassMessage)(id, SEL, id, NSInteger) = NULL;
+
+static void (*orig_startFragPresent)(id, SEL, id, id) = NULL;
+
+static void (*orig_hubListenStreamData)(id, SEL) = NULL;
+static void (*orig_hubStartLiveSession)(id, SEL) = NULL;
+static void (*orig_hubStopLive)(id, SEL) = NULL;
+static void (*orig_hubPauseLive)(id, SEL) = NULL;
+static void (*orig_hubResumeLive)(id, SEL) = NULL;
+
+static BOOL hooked_commSetup(id self, SEL _cmd) {
+    BOOL res = orig_commSetup ? orig_commSetup(self, _cmd) : YES;
+    vcamGameLog(@"IESLiveMTRoomExtensionCommunicatorImpl.setup -> %d (%p)", (int)res, self);
+    [[VCamGameBridge sharedBridge] _registerCommunicator:self];
+    return res;
+}
+
+static void hooked_commListenClient(id self, SEL _cmd) {
+    vcamGameLog(@"IESLiveMTRoomExtensionCommunicatorImpl.listenClientConnection (%p)", self);
+    [[VCamGameBridge sharedBridge] _registerCommunicator:self];
+    if (orig_commListenClient) orig_commListenClient(self, _cmd);
+}
+
+static void hooked_commCloseConnect(id self, SEL _cmd) {
+    vcamGameLog(@"IESLiveMTRoomExtensionCommunicatorImpl.closeConnect (%p)", self);
+    [[VCamGameBridge sharedBridge] _stopSessionWithReason:@"comm.closeConnect"];
+    if (orig_commCloseConnect) orig_commCloseConnect(self, _cmd);
+}
+
+static void hooked_commPassMessage(id self, SEL _cmd, id msg, NSInteger key) {
+    vcamGameLog(@"IESLiveMTRoomExtensionCommunicatorImpl.passMessage key=%ld msg=%@", (long)key, msg);
+    if (orig_commPassMessage) orig_commPassMessage(self, _cmd, msg, key);
+}
+
+static void hooked_startFragPresent(id self, SEL _cmd, id room, id handler) {
+    vcamGameLog(@"IESLiveMTScreenshotStartFragment.presentScreenshotStartWithRoom: (%p)", self);
+    if (orig_startFragPresent) orig_startFragPresent(self, _cmd, room, handler);
+    [[VCamGameBridge sharedBridge] _triggerSyntheticExtensionLaunchFromFragment:self];
+}
+
+static void hooked_hubListenStreamData(id self, SEL _cmd) {
+    vcamGameLog(@"IESLiveScreenshotHubImpl.listenStreamData (%p)", self);
+    [[VCamGameBridge sharedBridge] _registerScreenshotHub:self];
+    if (orig_hubListenStreamData) orig_hubListenStreamData(self, _cmd);
+    // Also grab communicator from hub in case setup happened earlier
+    SEL commSel = NSSelectorFromString(@"extensionCommunicator");
+    if ([self respondsToSelector:commSel]) {
+        id comm = ((id (*)(id, SEL))objc_msgSend)(self, commSel);
+        if (comm) [[VCamGameBridge sharedBridge] _registerCommunicator:comm];
+    }
+    [[VCamGameBridge sharedBridge] _startSessionWithReason:@"hub.listenStreamData"];
+}
+
+static void hooked_hubStartLiveSession(id self, SEL _cmd) {
+    vcamGameLog(@"IESLiveScreenshotHubImpl.startLiveSession (%p)", self);
+    [[VCamGameBridge sharedBridge] _registerScreenshotHub:self];
+    if (orig_hubStartLiveSession) orig_hubStartLiveSession(self, _cmd);
+    SEL commSel = NSSelectorFromString(@"extensionCommunicator");
+    if ([self respondsToSelector:commSel]) {
+        id comm = ((id (*)(id, SEL))objc_msgSend)(self, commSel);
+        if (comm) [[VCamGameBridge sharedBridge] _registerCommunicator:comm];
+    }
+    [[VCamGameBridge sharedBridge] _startSessionWithReason:@"hub.startLiveSession"];
+}
+
+static void hooked_hubStopLive(id self, SEL _cmd) {
+    vcamGameLog(@"IESLiveScreenshotHubImpl.stopLive (%p)", self);
+    [[VCamGameBridge sharedBridge] _stopSessionWithReason:@"hub.stopLive"];
+    if (orig_hubStopLive) orig_hubStopLive(self, _cmd);
+}
+
+static void hooked_hubPauseLive(id self, SEL _cmd) {
+    [[VCamGameBridge sharedBridge] _setPaused:YES];
+    if (orig_hubPauseLive) orig_hubPauseLive(self, _cmd);
+}
+
+static void hooked_hubResumeLive(id self, SEL _cmd) {
+    [[VCamGameBridge sharedBridge] _setPaused:NO];
+    if (orig_hubResumeLive) orig_hubResumeLive(self, _cmd);
+}
+
+static BOOL gGameHooksInstalled = NO;
+
+static int swizzleMethod(Class cls, NSString *selName, IMP newImp, IMP *origOut) {
+    if (!cls) return 0;
+    Method m = class_getInstanceMethod(cls, NSSelectorFromString(selName));
+    if (!m || method_getImplementation(m) == newImp) return 0;
+    *origOut = method_getImplementation(m);
+    method_setImplementation(m, newImp);
+    return 1;
+}
+
+static void installGameHooksInternal(void) {
+    if (gGameHooksInstalled) return;
+    int hooked = 0;
+
+    Class commCls = NSClassFromString(@"IESLiveMTRoomExtensionCommunicatorImpl");
+    hooked += swizzleMethod(commCls, @"setup", (IMP)hooked_commSetup, (IMP *)&orig_commSetup);
+    hooked += swizzleMethod(commCls, @"listenClientConnection", (IMP)hooked_commListenClient, (IMP *)&orig_commListenClient);
+    hooked += swizzleMethod(commCls, @"closeConnect", (IMP)hooked_commCloseConnect, (IMP *)&orig_commCloseConnect);
+    hooked += swizzleMethod(commCls, @"passMessage:forKey:", (IMP)hooked_commPassMessage, (IMP *)&orig_commPassMessage);
+
+    Class fragCls = NSClassFromString(@"IESLiveMTScreenshotStartFragment");
+    hooked += swizzleMethod(fragCls, @"presentScreenshotStartWithRoom:startExtensionSuccessfulHandler:",
+                            (IMP)hooked_startFragPresent, (IMP *)&orig_startFragPresent);
+
+    Class hubCls = NSClassFromString(@"IESLiveScreenshotHubImpl");
+    hooked += swizzleMethod(hubCls, @"listenStreamData", (IMP)hooked_hubListenStreamData, (IMP *)&orig_hubListenStreamData);
+    hooked += swizzleMethod(hubCls, @"startLiveSession", (IMP)hooked_hubStartLiveSession, (IMP *)&orig_hubStartLiveSession);
+    hooked += swizzleMethod(hubCls, @"stopLive", (IMP)hooked_hubStopLive, (IMP *)&orig_hubStopLive);
+    hooked += swizzleMethod(hubCls, @"pauseLive", (IMP)hooked_hubPauseLive, (IMP *)&orig_hubPauseLive);
+    hooked += swizzleMethod(hubCls, @"resumeLive", (IMP)hooked_hubResumeLive, (IMP *)&orig_hubResumeLive);
+
+    if (hooked > 0) {
+        gGameHooksInstalled = YES;
+        vcamGameLog(@"Installed %d Mobile Gaming LIVE hooks (comm=%d frag=%d hub=%d)",
+                    hooked, commCls != nil, fragCls != nil, hubCls != nil);
+    } else {
+        vcamGameLog(@"Waiting for MusicallyCore classes (comm=%d frag=%d hub=%d)",
+                    commCls != nil, fragCls != nil, hubCls != nil);
+    }
+}
+
++ (void)install {
+    installGameHooksInternal();
+    if (!gGameHooksInstalled) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            installGameHooksInternal();
+        });
+    }
+}
+
+@end

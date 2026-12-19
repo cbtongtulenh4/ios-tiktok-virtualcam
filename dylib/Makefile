@@ -21,7 +21,7 @@ LDFLAGS  := -arch $(ARCH) -isysroot $(SDK) -miphoneos-version-min=$(MIN_IOS) \
             -framework UIKit
 
 C_SRCS   := fishhook.c
-M_SRCS   := VCamRingBuffer.m VCamVideoDecoder.m VCamServer.m VCamHooks.m VCamEntry.m
+M_SRCS   := VCamRingBuffer.m VCamVideoDecoder.m VCamGameBridge.m VCamServer.m VCamHooks.m VCamEntry.m
 
 C_OBJS   := $(patsubst %.c,$(OUT_DIR)/%.o,$(C_SRCS))
 M_OBJS   := $(patsubst %.m,$(OUT_DIR)/%.o,$(M_SRCS))

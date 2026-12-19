@@ -1,6 +1,7 @@
 #import "VCamServer.h"
 #import "VCamVideoDecoder.h"
 #import "VCamRingBuffer.h"
+#import "VCamGameBridge.h"
 
 #import <sys/socket.h>
 #import <netinet/in.h>
@@ -286,6 +287,7 @@ static BOOL writeExact(int fd, const uint8_t *buf, size_t len) {
         @autoreleasepool {
             if (pktType == VCAM_PKT_VIDEO_H264) {
                 [[VCamVideoDecoder sharedDecoder] decodeAnnexB:payloadBuf length:length ptsMs:ptsMs];
+                [[VCamGameBridge sharedBridge] onH264AnnexB:payloadBuf length:length flags:hdr[1] ptsMs:ptsMs];
             } else if (pktType == VCAM_PKT_AUDIO_PCM) {
                 if (length >= 2) {
                     [[VCamRingBuffer sharedBuffer] writeSamples:(const int16_t *)payloadBuf count:(length / 2)];
@@ -392,7 +394,10 @@ static NSString *fourCCString(OSType code) {
             @"audioUnitChannels": @(auCh),
             @"audioUnitFloat": @(auFloat),
             @"hasFrame": @([[VCamVideoDecoder sharedDecoder] hasFreshFrame]),
-            @"audioActive": @([[VCamRingBuffer sharedBuffer] isActive])
+            @"audioActive": @([[VCamRingBuffer sharedBuffer] isActive]),
+            @"gameLiveActive": @([[VCamGameBridge sharedBridge] gameLiveActive]),
+            @"gameVideoSent": @([[VCamGameBridge sharedBridge] gameVideoSentCount]),
+            @"gameAudioSent": @([[VCamGameBridge sharedBridge] gameAudioSentCount])
         };
         json = [NSJSONSerialization dataWithJSONObject:tel options:0 error:nil];
     } @catch (NSException *ex) {

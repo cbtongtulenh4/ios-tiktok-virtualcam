@@ -2,6 +2,7 @@
 #import "VCamServer.h"
 #import "VCamVideoDecoder.h"
 #import "VCamRingBuffer.h"
+#import "VCamGameBridge.h"
 #import "fishhook.h"
 
 #import <AVFoundation/AVFoundation.h>
@@ -771,6 +772,9 @@ static void installLive1080Hooks(void) {
                 installLive1080Hooks();
             });
         }
+
+        // 5. Hook TikTok Mobile Gaming LIVE (synthetic extension bridge)
+        [VCamGameBridge install];
     });
 }
 

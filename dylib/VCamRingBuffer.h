@@ -7,6 +7,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface VCamRingBuffer : NSObject
 
 + (instancetype)sharedBuffer;
++ (instancetype)micBuffer;
 
 /// Append mono int16 PCM samples (48000 Hz) from PC.
 - (void)writeSamples:(const int16_t *)samples count:(NSUInteger)count;
@@ -31,6 +32,22 @@ NS_ASSUME_NONNULL_BEGIN
          targetSampleRate:(double)targetSampleRate
                  channels:(NSUInteger)channels
               interleaved:(BOOL)interleaved;
+
+/// Mix `frameCount` frames (scaled by `gain`) into an existing int16 buffer with clamping.
+- (NSUInteger)mixInt16:(int16_t *)ioBuf
+            frameCount:(NSUInteger)frameCount
+      targetSampleRate:(double)targetSampleRate
+              channels:(NSUInteger)channels
+           interleaved:(BOOL)interleaved
+                  gain:(float)gain;
+
+/// Mix `frameCount` frames (scaled by `gain`) into an existing float32 buffer with clamping.
+- (NSUInteger)mixFloat32:(float *)ioBuf
+              frameCount:(NSUInteger)frameCount
+        targetSampleRate:(double)targetSampleRate
+                channels:(NSUInteger)channels
+             interleaved:(BOOL)interleaved
+                    gain:(float)gain;
 
 @end
 

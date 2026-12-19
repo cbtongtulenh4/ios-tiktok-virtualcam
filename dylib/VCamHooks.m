@@ -238,25 +238,24 @@ static OSStatus hooked_AudioUnitRender(AudioUnit inUnit,
     VCamServer *srv = [VCamServer sharedServer];
     [srv recordAudioUnitHit:asbd.mSampleRate channels:asbd.mChannelsPerFrame isFloat:isFloat];
 
-    // During Mobile Gaming LIVE, VCamGameBridge injects clean PC audio as App Audio.
-    // Mute the iPhone mic AudioUnit so it doesn't compete for VCamRingBuffer or leak room noise.
-    if ([[VCamGameBridge sharedBridge] gameLiveActive] &&
-        srv.audioEnabled &&
-        srv.mode != VCamModePassthrough) {
-        for (UInt32 i = 0; i < ioData->mNumberBuffers; i++) {
-            if (ioData->mBuffers[i].mData && ioData->mBuffers[i].mDataByteSize > 0) {
-                memset(ioData->mBuffers[i].mData, 0, ioData->mBuffers[i].mDataByteSize);
-            }
-        }
-        return st;
-    }
-
-    VCamRingBuffer *ring = [VCamRingBuffer sharedBuffer];
-    if (!srv.audioEnabled || srv.mode == VCamModePassthrough || ![ring isActive]) {
+    if (!srv.audioEnabled || srv.mode == VCamModePassthrough) {
         return st;
     }
 
     if (asbd.mFormatID != kAudioFormatLinearPCM) {
+        return st;
+    }
+
+    VCamRingBuffer *ring = [VCamRingBuffer sharedBuffer];
+    VCamRingBuffer *micRing = [VCamRingBuffer micBuffer];
+    BOOL gameLive = [[VCamGameBridge sharedBridge] gameLiveActive];
+    BOOL hasGameAudio = (!gameLive) && [ring isActive];
+    BOOL hasMicAudio = [micRing isActive];
+    float micGain = srv.micVolume;
+
+    // During Mobile Gaming LIVE, VCamGameBridge injects clean PC game audio on the App Audio channel.
+    // On the Mic AudioUnit: inject micRing (e.g. quiet MP3 voice) if active, else silence to avoid room noise.
+    if (!gameLive && !hasGameAudio && !hasMicAudio) {
         return st;
     }
 
@@ -266,30 +265,65 @@ static OSStatus hooked_AudioUnitRender(AudioUnit inUnit,
         UInt32 ch = buf->mNumberChannels > 0 ? buf->mNumberChannels : 1;
         if (!isFloat && asbd.mBitsPerChannel == 16 &&
             buf->mDataByteSize >= inNumberFrames * ch * sizeof(int16_t)) {
-            [ring readInt16:(int16_t *)buf->mData
-                 frameCount:inNumberFrames
-           targetSampleRate:asbd.mSampleRate
-                   channels:ch
-                interleaved:YES];
+            if (hasGameAudio) {
+                [ring readInt16:(int16_t *)buf->mData
+                     frameCount:inNumberFrames
+               targetSampleRate:asbd.mSampleRate
+                       channels:ch
+                    interleaved:YES];
+            } else {
+                memset(buf->mData, 0, inNumberFrames * ch * sizeof(int16_t));
+            }
+            if (hasMicAudio && micGain > 0.001f) {
+                [micRing mixInt16:(int16_t *)buf->mData
+                       frameCount:inNumberFrames
+                 targetSampleRate:asbd.mSampleRate
+                         channels:ch
+                      interleaved:YES
+                             gain:micGain];
+            }
         } else if (isFloat && asbd.mBitsPerChannel == 32 &&
                    buf->mDataByteSize >= inNumberFrames * ch * sizeof(float)) {
-            [ring readFloat32:(float *)buf->mData
-                   frameCount:inNumberFrames
-             targetSampleRate:asbd.mSampleRate
-                     channels:ch
-                  interleaved:YES];
+            if (hasGameAudio) {
+                [ring readFloat32:(float *)buf->mData
+                       frameCount:inNumberFrames
+                 targetSampleRate:asbd.mSampleRate
+                         channels:ch
+                      interleaved:YES];
+            } else {
+                memset(buf->mData, 0, inNumberFrames * ch * sizeof(float));
+            }
+            if (hasMicAudio && micGain > 0.001f) {
+                [micRing mixFloat32:(float *)buf->mData
+                         frameCount:inNumberFrames
+                   targetSampleRate:asbd.mSampleRate
+                           channels:ch
+                        interleaved:YES
+                               gain:micGain];
+            }
         }
     } else if (ioData->mNumberBuffers > 1) {
-        // Non-interleaved: read mono into buffer 0, mirror to remaining buffers
         AudioBuffer *b0 = &ioData->mBuffers[0];
         if (!b0->mData) return st;
         if (!isFloat && asbd.mBitsPerChannel == 16 &&
             b0->mDataByteSize >= inNumberFrames * sizeof(int16_t)) {
-            [ring readInt16:(int16_t *)b0->mData
-                 frameCount:inNumberFrames
-           targetSampleRate:asbd.mSampleRate
-                   channels:1
-                interleaved:NO];
+            if (hasGameAudio) {
+                [ring readInt16:(int16_t *)b0->mData
+                     frameCount:inNumberFrames
+               targetSampleRate:asbd.mSampleRate
+                       channels:1
+                    interleaved:NO];
+            } else {
+                memset(b0->mData, 0, inNumberFrames * sizeof(int16_t));
+            }
+            if (hasMicAudio && micGain > 0.001f) {
+                [micRing mixInt16:(int16_t *)b0->mData
+                       frameCount:inNumberFrames
+                 targetSampleRate:asbd.mSampleRate
+                         channels:1
+                      interleaved:NO
+                             gain:micGain];
+            }
             for (UInt32 i = 1; i < ioData->mNumberBuffers; i++) {
                 if (ioData->mBuffers[i].mData &&
                     ioData->mBuffers[i].mDataByteSize >= inNumberFrames * sizeof(int16_t)) {
@@ -298,11 +332,23 @@ static OSStatus hooked_AudioUnitRender(AudioUnit inUnit,
             }
         } else if (isFloat && asbd.mBitsPerChannel == 32 &&
                    b0->mDataByteSize >= inNumberFrames * sizeof(float)) {
-            [ring readFloat32:(float *)b0->mData
-                   frameCount:inNumberFrames
-             targetSampleRate:asbd.mSampleRate
-                     channels:1
-                  interleaved:NO];
+            if (hasGameAudio) {
+                [ring readFloat32:(float *)b0->mData
+                       frameCount:inNumberFrames
+                 targetSampleRate:asbd.mSampleRate
+                         channels:1
+                      interleaved:NO];
+            } else {
+                memset(b0->mData, 0, inNumberFrames * sizeof(float));
+            }
+            if (hasMicAudio && micGain > 0.001f) {
+                [micRing mixFloat32:(float *)b0->mData
+                         frameCount:inNumberFrames
+                   targetSampleRate:asbd.mSampleRate
+                           channels:1
+                        interleaved:NO
+                               gain:micGain];
+            }
             for (UInt32 i = 1; i < ioData->mNumberBuffers; i++) {
                 if (ioData->mBuffers[i].mData &&
                     ioData->mBuffers[i].mDataByteSize >= inNumberFrames * sizeof(float)) {

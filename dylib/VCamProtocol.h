@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 // Wire packet header (12 bytes, big-endian multi-byte fields)
-// [0]     type:     1=H264 Annex-B, 2=Audio PCM (s16le 48kHz mono), 3=Control JSON, 4=Telemetry JSON
+// [0]     type:     1=H264 Annex-B, 2=Audio PCM (s16le 48kHz mono), 3=Control JSON, 4=Telemetry JSON, 5=Mic PCM (s16le 48kHz mono)
 // [1]     flags:    bit 0 = keyframe
 // [2..3]  reserved: 0
 // [4..7]  length:   uint32 big-endian payload length
@@ -17,6 +17,7 @@
 #define VCAM_PKT_AUDIO_PCM   0x02
 #define VCAM_PKT_CONTROL     0x03
 #define VCAM_PKT_TELEMETRY   0x04
+#define VCAM_PKT_MIC_PCM     0x05
 
 #define VCAM_FLAG_KEYFRAME   0x01
 

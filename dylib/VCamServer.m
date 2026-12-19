@@ -53,7 +53,9 @@
         _mode = VCamModeStream;
         _rotationDegrees = 0;
         _audioEnabled = YES;
+        _micVolume = 1.0f;
         _listenPort = [self _detectPortFromBundleId];
+        _micListenPort = (uint16_t)(_listenPort + 100);
     }
     return self;
 }
@@ -112,6 +114,11 @@
     dispatch_queue_t srvQueue = dispatch_queue_create("com.virtualcam.server", DISPATCH_QUEUE_SERIAL);
     dispatch_async(srvQueue, ^{
         [self _runAcceptLoop];
+    });
+
+    dispatch_queue_t micQueue = dispatch_queue_create("com.virtualcam.micserver", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(micQueue, ^{
+        [self _runMicAcceptLoop];
     });
 
     dispatch_queue_t telQueue = dispatch_queue_create("com.virtualcam.telemetry", DISPATCH_QUEUE_SERIAL);
@@ -244,12 +251,109 @@ static BOOL writeExact(int fd, const uint8_t *buf, size_t len) {
 
             [[VCamVideoDecoder sharedDecoder] reset];
             [[VCamRingBuffer sharedBuffer] reset];
+            [[VCamRingBuffer micBuffer] reset];
         }
 
         close(fd);
         _listenFd = -1;
         [NSThread sleepForTimeInterval:1.0];
     }
+}
+
+- (void)_runMicAcceptLoop {
+    while (YES) {
+        int fd = socket(AF_INET6, SOCK_STREAM, 0);
+        BOOL isV6 = (fd >= 0);
+        if (!isV6) fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
+            [NSThread sleepForTimeInterval:2.0];
+            continue;
+        }
+        int yes = 1;
+        int no = 0;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+#ifdef SO_NOSIGPIPE
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+#endif
+        int bindRes = -1;
+        if (isV6) {
+            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &no, sizeof(no));
+            struct sockaddr_in6 addr6;
+            memset(&addr6, 0, sizeof(addr6));
+            addr6.sin6_family = AF_INET6;
+            addr6.sin6_addr = in6addr_any;
+            addr6.sin6_port = htons(_micListenPort);
+            bindRes = bind(fd, (struct sockaddr *)&addr6, sizeof(addr6));
+        } else {
+            struct sockaddr_in addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_ANY);
+            addr.sin_port = htons(_micListenPort);
+            bindRes = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
+        }
+        if (bindRes < 0 || listen(fd, 2) < 0) {
+            close(fd);
+            [NSThread sleepForTimeInterval:2.0];
+            continue;
+        }
+        os_log_error(OS_LOG_DEFAULT, "[VirtualCam] Sidecar Mic TCP server listening on port %u", _micListenPort);
+
+        while (YES) {
+            struct sockaddr_storage cliAddr;
+            socklen_t cliLen = sizeof(cliAddr);
+            int cfd = accept(fd, (struct sockaddr *)&cliAddr, &cliLen);
+            if (cfd < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            int nodelay = 1;
+            setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+#ifdef SO_NOSIGPIPE
+            setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nodelay, sizeof(nodelay));
+#endif
+            os_log_error(OS_LOG_DEFAULT, "[VirtualCam] Sidecar Mic client connected on port %u", _micListenPort);
+            [self _handleMicClient:cfd];
+            os_log_error(OS_LOG_DEFAULT, "[VirtualCam] Sidecar Mic client disconnected");
+            close(cfd);
+            [[VCamRingBuffer micBuffer] reset];
+        }
+        close(fd);
+        [NSThread sleepForTimeInterval:1.0];
+    }
+}
+
+- (void)_handleMicClient:(int)cfd {
+    uint8_t hdr[VCAM_PKT_HEADER_SIZE];
+    uint8_t *payloadBuf = NULL;
+    size_t payloadCap = 0;
+
+    while (readExact(cfd, hdr, VCAM_PKT_HEADER_SIZE)) {
+        uint8_t pktType = hdr[0];
+        uint32_t length = ((uint32_t)hdr[4] << 24) |
+                          ((uint32_t)hdr[5] << 16) |
+                          ((uint32_t)hdr[6] << 8)  |
+                          ((uint32_t)hdr[7]);
+        if (length > VCAM_MAX_PAYLOAD_SIZE) break;
+        if (length > payloadCap) {
+            uint8_t *newBuf = (uint8_t *)realloc(payloadBuf, length);
+            if (!newBuf) break;
+            payloadBuf = newBuf;
+            payloadCap = length;
+        }
+        if (length > 0 && !readExact(cfd, payloadBuf, length)) break;
+
+        @autoreleasepool {
+            if (pktType == VCAM_PKT_MIC_PCM || pktType == VCAM_PKT_AUDIO_PCM) {
+                if (length >= 2) {
+                    [[VCamRingBuffer micBuffer] writeSamples:(const int16_t *)payloadBuf count:(length / 2)];
+                }
+            } else if (pktType == VCAM_PKT_CONTROL && length > 0) {
+                [self _handleControlJSON:[NSData dataWithBytes:payloadBuf length:length]];
+            }
+        }
+    }
+    if (payloadBuf) free(payloadBuf);
 }
 
 - (void)_handleClient:(int)cfd {
@@ -301,6 +405,10 @@ static BOOL writeExact(int fd, const uint8_t *buf, size_t len) {
                         [[VCamRingBuffer sharedBuffer] writeSamples:(const int16_t *)payloadBuf count:(length / 2)];
                     }
                 }
+            } else if (pktType == VCAM_PKT_MIC_PCM) {
+                if (length >= 2) {
+                    [[VCamRingBuffer micBuffer] writeSamples:(const int16_t *)payloadBuf count:(length / 2)];
+                }
             } else if (pktType == VCAM_PKT_CONTROL && length > 0) {
                 [self _handleControlJSON:[NSData dataWithBytes:payloadBuf length:length]];
             }
@@ -340,8 +448,16 @@ static BOOL writeExact(int fd, const uint8_t *buf, size_t len) {
         self.audioEnabled = aud.boolValue;
     }
 
-    NSLog(@"[VirtualCam] Control updated: mode=%d rot=%d audio=%d",
-          (int)self.mode, self.rotationDegrees, (int)self.audioEnabled);
+    NSNumber *micVol = dict[@"micVolume"];
+    if ([micVol isKindOfClass:[NSNumber class]]) {
+        float v = micVol.floatValue;
+        if (v < 0.0f) v = 0.0f;
+        if (v > 2.0f) v = 2.0f;
+        self.micVolume = v;
+    }
+
+    NSLog(@"[VirtualCam] Control updated: mode=%d rot=%d audio=%d micVol=%.2f",
+          (int)self.mode, self.rotationDegrees, (int)self.audioEnabled, self.micVolume);
 }
 
 static NSString *fourCCString(OSType code) {
@@ -404,6 +520,8 @@ static NSString *fourCCString(OSType code) {
             @"audioUnitFloat": @(auFloat),
             @"hasFrame": @([[VCamVideoDecoder sharedDecoder] hasFreshFrame]),
             @"audioActive": @([[VCamRingBuffer sharedBuffer] isActive]),
+            @"micActive": @([[VCamRingBuffer micBuffer] isActive]),
+            @"micVolume": @(self.micVolume),
             @"gameLiveActive": @([[VCamGameBridge sharedBridge] gameLiveActive]),
             @"gameVideoSent": @([[VCamGameBridge sharedBridge] gameVideoSentCount]),
             @"gameAudioSent": @([[VCamGameBridge sharedBridge] gameAudioSentCount])

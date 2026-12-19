@@ -5,6 +5,7 @@
 #import "VCamProtocol.h"
 
 #import <AudioToolbox/AudioToolbox.h>
+#import <libkern/OSByteOrder.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <mach/mach_time.h>
@@ -446,7 +447,7 @@ static size_t vcamFindStartCode(const uint8_t *buf, size_t len, size_t start, si
 
     ah.asbd.mSampleRate       = 48000.0;
     ah.asbd.mFormatID         = kAudioFormatLinearPCM;
-    ah.asbd.mFormatFlags      = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+    ah.asbd.mFormatFlags      = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsBigEndian | kAudioFormatFlagIsPacked;
     ah.asbd.mBytesPerPacket   = (UInt32)(channels * 2);
     ah.asbd.mFramesPerPacket  = 1;
     ah.asbd.mBytesPerFrame    = (UInt32)(channels * 2);
@@ -497,8 +498,10 @@ static size_t vcamFindStartCode(const uint8_t *buf, size_t len, size_t start, si
             remaining -= take;
 
             if (self->_audioStageCount == kChunkFrames) {
+                // TikTok pushAudioDataWithOpt:head: unconditionally byte-swaps every 16-bit sample
+                // (ReplayKit RPSampleBufferTypeAudioApp delivers Big-Endian s16be PCM).
                 for (NSUInteger i = 0; i < kChunkFrames; i++) {
-                    int16_t s = self->_audioStage[i];
+                    int16_t s = (int16_t)OSSwapHostToBigInt16((uint16_t)self->_audioStage[i]);
                     stereoBuf[i * 2]     = s;
                     stereoBuf[i * 2 + 1] = s;
                 }

@@ -25,7 +25,7 @@ typedef struct {
 // Matches ObjC encoding {?=iiqqiiiiiiqi} (64 bytes)
 typedef struct {
     int32_t dataLength;       // +0x00
-    int32_t videoFrameType;   // +0x04: 0 = IDR/I-frame, 1 = P-frame
+    int32_t videoFrameType;   // +0x04: 1 = IDR/I-frame, 2 = SPS/PPS, 3 = P-frame, 4 = B-frame
     int64_t timestamp;        // +0x08: PTS in microseconds
     int64_t dts;              // +0x10: DTS in milliseconds
     int32_t reserved0;        // +0x18
@@ -384,9 +384,9 @@ static size_t vcamFindStartCode(const uint8_t *buf, size_t len, size_t start, si
         VCamGameVideoHead vh;
         memset(&vh, 0, sizeof(vh));
         vh.dataLength     = (int32_t)vLen;
-        vh.videoFrameType = hasIDR ? 0 : 1;  // 0 = IDR/I-frame, 1 = P-frame
+        vh.videoFrameType = hasIDR ? 1 : 3;  // 1 = IDR/I-frame, 3 = P-frame (verified from TTLSLiveStreamSessionNative)
         vh.timestamp      = nowUs;           // microseconds
-        vh.dts            = nowUs / 1000;    // milliseconds
+        vh.dts            = nowUs / 1000;    // milliseconds (multiplied by 1000 inside LiveCore)
         vh.width          = w;
         vh.height         = h;
         vh.sendTimeMs     = vcamEpochMs();

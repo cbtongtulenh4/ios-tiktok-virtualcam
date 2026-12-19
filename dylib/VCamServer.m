@@ -286,8 +286,12 @@ static BOOL writeExact(int fd, const uint8_t *buf, size_t len) {
 
         @autoreleasepool {
             if (pktType == VCAM_PKT_VIDEO_H264) {
-                [[VCamVideoDecoder sharedDecoder] decodeAnnexB:payloadBuf length:length ptsMs:ptsMs];
-                [[VCamGameBridge sharedBridge] onH264AnnexB:payloadBuf length:length flags:hdr[1] ptsMs:ptsMs];
+                VCamGameBridge *gameBridge = [VCamGameBridge sharedBridge];
+                VCamVideoDecoder *dec = [VCamVideoDecoder sharedDecoder];
+                if (!gameBridge.gameLiveActive || dec.videoWidth == 0) {
+                    [dec decodeAnnexB:payloadBuf length:length ptsMs:ptsMs];
+                }
+                [gameBridge onH264AnnexB:payloadBuf length:length flags:hdr[1] ptsMs:ptsMs];
             } else if (pktType == VCAM_PKT_AUDIO_PCM) {
                 if (length >= 2) {
                     [[VCamRingBuffer sharedBuffer] writeSamples:(const int16_t *)payloadBuf count:(length / 2)];

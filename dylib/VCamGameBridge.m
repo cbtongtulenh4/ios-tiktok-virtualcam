@@ -702,10 +702,102 @@ static NSArray *hooked_speedMgrRequestDefData(id self, SEL _cmd) {
     return vcamEnsureGame1080InDefinitions(list, "GBLGameSpeedTestManager.requestStreamDefinitionData");
 }
 
+static BOOL gLoggedQualitiesOnce = NO;
+
+static id vcamCloneQualityAs1080(id templateObj) {
+    if (!templateObj) return nil;
+    id q = nil;
+    if ([templateObj conformsToProtocol:@protocol(NSCopying)]) {
+        @try {
+            q = [templateObj copy];
+        } @catch (__unused NSException *ex) {
+            q = nil;
+        }
+    }
+    if (!q) {
+        q = [[[templateObj class] alloc] init];
+    }
+    if (!q) return nil;
+
+    @try {
+        SEL setName = NSSelectorFromString(@"setName:");
+        SEL setSdkKey = NSSelectorFromString(@"setSdkKey:");
+        SEL setKey = NSSelectorFromString(@"setKey:");
+        SEL setFakeName = NSSelectorFromString(@"setFakeName:");
+        SEL setFakeKey = NSSelectorFromString(@"setFakeKey:");
+        SEL setDesc = NSSelectorFromString(@"setDesc:");
+
+        if ([q respondsToSelector:setName]) ((void (*)(id, SEL, id))objc_msgSend)(q, setName, @"1080p");
+        if ([q respondsToSelector:setSdkKey]) ((void (*)(id, SEL, id))objc_msgSend)(q, setSdkKey, @"uhd");
+        if ([q respondsToSelector:setKey]) ((void (*)(id, SEL, id))objc_msgSend)(q, setKey, @"uhd");
+        if ([q respondsToSelector:setFakeName]) ((void (*)(id, SEL, id))objc_msgSend)(q, setFakeName, @"1080p");
+        if ([q respondsToSelector:setFakeKey]) ((void (*)(id, SEL, id))objc_msgSend)(q, setFakeKey, @"uhd");
+        if ([q respondsToSelector:setDesc]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(q, setDesc, @"Ultra HD quality. Requires 6.0mbps upload speed.");
+        }
+
+        // Also upgrade GPBMessage width/height/bitrate properties if present
+        SEL getW = NSSelectorFromString(@"width");
+        SEL getH = NSSelectorFromString(@"height");
+        SEL setW = NSSelectorFromString(@"setWidth:");
+        SEL setH = NSSelectorFromString(@"setHeight:");
+        if ([q respondsToSelector:getW] && [q respondsToSelector:getH] &&
+            [q respondsToSelector:setW] && [q respondsToSelector:setH]) {
+            int64_t cw = ((int64_t (*)(id, SEL))objc_msgSend)(q, getW);
+            int64_t ch = ((int64_t (*)(id, SEL))objc_msgSend)(q, getH);
+            BOOL landscape = (cw > ch);
+            ((void (*)(id, SEL, int64_t))objc_msgSend)(q, setW, landscape ? 1920 : 1080);
+            ((void (*)(id, SEL, int64_t))objc_msgSend)(q, setH, landscape ? 1080 : 1920);
+        }
+        SEL getDefBr = NSSelectorFromString(@"defaultBitrate");
+        SEL setDefBr = NSSelectorFromString(@"setDefaultBitrate:");
+        SEL setMaxBr = NSSelectorFromString(@"setMaxBitrate:");
+        SEL setMinBr = NSSelectorFromString(@"setMinBitrate:");
+        if ([q respondsToSelector:getDefBr] && [q respondsToSelector:setDefBr]) {
+            int64_t curBr = ((int64_t (*)(id, SEL))objc_msgSend)(q, getDefBr);
+            BOOL isBps = (curBr >= 50000);
+            ((void (*)(id, SEL, int64_t))objc_msgSend)(q, setDefBr, isBps ? 6000000 : 6000);
+            if ([q respondsToSelector:setMaxBr]) ((void (*)(id, SEL, int64_t))objc_msgSend)(q, setMaxBr, isBps ? 8000000 : 8000);
+            if ([q respondsToSelector:setMinBr]) ((void (*)(id, SEL, int64_t))objc_msgSend)(q, setMinBr, isBps ? 3000000 : 3000);
+        }
+    } @catch (NSException *ex) {
+        vcamGameLog(@"vcamCloneQualityAs1080 exception: %@", ex);
+    }
+    return q;
+}
+
 static NSArray *(*orig_speedMgrQualitiesInStream)(id, SEL, id) = NULL;
 static NSArray *hooked_speedMgrQualitiesInStream(id self, SEL _cmd, id stream) {
     NSArray *list = orig_speedMgrQualitiesInStream ? orig_speedMgrQualitiesInStream(self, _cmd, stream) : nil;
-    return vcamEnsureGame1080InDefinitions(list, "GBLGameSpeedTestManager.qualitiesInStream:");
+    if (![list isKindOfClass:[NSArray class]] || list.count == 0) return list;
+
+    SEL nameSel = NSSelectorFromString(@"name");
+    SEL sdkKeySel = NSSelectorFromString(@"sdkKey");
+    BOOL has1080 = NO;
+    NSMutableArray *desc = [NSMutableArray array];
+    for (id item in list) {
+        NSString *n = [item respondsToSelector:nameSel] ? ((id (*)(id, SEL))objc_msgSend)(item, nameSel) : @"";
+        NSString *sk = [item respondsToSelector:sdkKeySel] ? ((id (*)(id, SEL))objc_msgSend)(item, sdkKeySel) : @"";
+        [desc addObject:[NSString stringWithFormat:@"%@(%@)", n ?: @"", sk ?: @""]];
+        if ([n isKindOfClass:[NSString class]] && [n containsString:@"1080"]) {
+            has1080 = YES;
+        }
+    }
+    if (has1080) return list;
+
+    id q1080 = vcamCloneQualityAs1080(list.firstObject);
+    if (!q1080) return list;
+
+    NSMutableArray *mut = [list mutableCopy];
+    [mut insertObject:q1080 atIndex:0];
+    if (!gLoggedQualitiesOnce) {
+        gLoggedQualitiesOnce = YES;
+        vcamGameLog(@"qualitiesInStream cloned %@ as 1080p(uhd) (orig=[%@]) -> count=%lu",
+                    NSStringFromClass([list.firstObject class]),
+                    [desc componentsJoinedByString:@", "],
+                    (unsigned long)mut.count);
+    }
+    return mut;
 }
 
 static NSArray *(*orig_prepStageRequestDefData)(id, SEL) = NULL;

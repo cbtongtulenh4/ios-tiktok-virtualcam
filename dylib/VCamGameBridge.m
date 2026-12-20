@@ -696,6 +696,81 @@ static NSArray *hooked_prepSupportedDefinitions(id self, SEL _cmd) {
     return vcamEnsureGame1080InDefinitions(list, "GBLPreparationDefinitionPanelViewModel.supportedDefinitions");
 }
 
+static NSArray *(*orig_speedMgrRequestDefData)(id, SEL) = NULL;
+static NSArray *hooked_speedMgrRequestDefData(id self, SEL _cmd) {
+    NSArray *list = orig_speedMgrRequestDefData ? orig_speedMgrRequestDefData(self, _cmd) : nil;
+    return vcamEnsureGame1080InDefinitions(list, "GBLGameSpeedTestManager.requestStreamDefinitionData");
+}
+
+static NSArray *(*orig_speedMgrQualitiesInStream)(id, SEL, id) = NULL;
+static NSArray *hooked_speedMgrQualitiesInStream(id self, SEL _cmd, id stream) {
+    NSArray *list = orig_speedMgrQualitiesInStream ? orig_speedMgrQualitiesInStream(self, _cmd, stream) : nil;
+    return vcamEnsureGame1080InDefinitions(list, "GBLGameSpeedTestManager.qualitiesInStream:");
+}
+
+static NSArray *(*orig_prepStageRequestDefData)(id, SEL) = NULL;
+static NSArray *hooked_prepStageRequestDefData(id self, SEL _cmd) {
+    NSArray *list = orig_prepStageRequestDefData ? orig_prepStageRequestDefData(self, _cmd) : nil;
+    return vcamEnsureGame1080InDefinitions(list, "GBLPreparationStageDefinitionManagerServiceImp.requestStreamDefinitionData");
+}
+
+static void (*orig_defPanelSetDatas)(id, SEL, NSArray *) = NULL;
+static void hooked_defPanelSetDatas(id self, SEL _cmd, NSArray *datas) {
+    if ([datas isKindOfClass:[NSArray class]] && datas.count > 0) {
+        SEL defModelSel = NSSelectorFromString(@"definitionModel");
+        SEL nameSel = NSSelectorFromString(@"name");
+        BOOL has1080 = NO;
+        BOOL blackTheme = NO;
+        NSMutableArray *desc = [NSMutableArray array];
+        for (id cell in datas) {
+            id dm = [cell respondsToSelector:defModelSel] ? ((id (*)(id, SEL))objc_msgSend)(cell, defModelSel) : cell;
+            NSString *n = (dm && [dm respondsToSelector:nameSel]) ? ((id (*)(id, SEL))objc_msgSend)(dm, nameSel) : @"";
+            [desc addObject:[NSString stringWithFormat:@"%@(%@)", NSStringFromClass([cell class]), n ?: @""]];
+            if ([n isKindOfClass:[NSString class]] && [n containsString:@"1080"]) {
+                has1080 = YES;
+            }
+        }
+        SEL btSel = NSSelectorFromString(@"blackTheme");
+        if ([datas.firstObject respondsToSelector:btSel]) {
+            blackTheme = ((BOOL (*)(id, SEL))objc_msgSend)(datas.firstObject, btSel);
+        }
+        if (!has1080) {
+            Class cellCls = NSClassFromString(@"GBLDefinitionListCellModel");
+            id m1080 = vcamCreateGame1080DefinitionModel();
+            if (cellCls && m1080 && [datas.firstObject isKindOfClass:cellCls]) {
+                id cell1080 = [[cellCls alloc] init];
+                SEL setDm = NSSelectorFromString(@"setDefinitionModel:");
+                SEL setBt = NSSelectorFromString(@"setBlackTheme:");
+                if ([cell1080 respondsToSelector:setDm]) ((void (*)(id, SEL, id))objc_msgSend)(cell1080, setDm, m1080);
+                if ([cell1080 respondsToSelector:setBt]) ((void (*)(id, SEL, BOOL))objc_msgSend)(cell1080, setBt, blackTheme);
+                NSMutableArray *mut = [datas mutableCopy];
+                [mut insertObject:cell1080 atIndex:0];
+                vcamGameLog(@"GBLDefinitionPanelViewModel.setDatas injected 1080p cell (orig=[%@]) -> count=%lu",
+                            [desc componentsJoinedByString:@", "], (unsigned long)mut.count);
+                if (orig_defPanelSetDatas) orig_defPanelSetDatas(self, _cmd, mut);
+                return;
+            }
+        } else {
+            vcamGameLog(@"GBLDefinitionPanelViewModel.setDatas already has 1080p: [%@]", [desc componentsJoinedByString:@", "]);
+        }
+    }
+    if (orig_defPanelSetDatas) orig_defPanelSetDatas(self, _cmd, datas);
+}
+
+static void (*orig_defPanelOnSelectedModel)(id, SEL, id) = NULL;
+static void hooked_defPanelOnSelectedModel(id self, SEL _cmd, id model) {
+    SEL nameSel = NSSelectorFromString(@"name");
+    SEL keySel = NSSelectorFromString(@"key");
+    NSString *n = (model && [model respondsToSelector:nameSel]) ? ((id (*)(id, SEL))objc_msgSend)(model, nameSel) : @"";
+    NSString *k = (model && [model respondsToSelector:keySel]) ? ((id (*)(id, SEL))objc_msgSend)(model, keySel) : @"";
+    BOOL is1080 = ([n isKindOfClass:[NSString class]] && [n containsString:@"1080"]) ||
+                  ([k isKindOfClass:[NSString class]] && [k containsString:@"uhd"]);
+    gGameSelected1080p = is1080;
+    [[NSUserDefaults standardUserDefaults] setBool:is1080 forKey:@"vcam_game_1080p_selected"];
+    vcamGameLog(@"GBLDefinitionPanelViewModel.onSelectedModel: name=%@ key=%@ -> is1080=%d", n, k, (int)is1080);
+    if (orig_defPanelOnSelectedModel) orig_defPanelOnSelectedModel(self, _cmd, model);
+}
+
 static void (*orig_prepOnSelectedModel)(id, SEL, id) = NULL;
 static void hooked_prepOnSelectedModel(id self, SEL _cmd, id model) {
     SEL nameSel = NSSelectorFromString(@"name");
@@ -743,10 +818,8 @@ static void vcamPatchSdkParamsDict(NSMutableDictionary *dict, int targetW, int t
     }
 }
 
-static id (*orig_constructStreamConfig)(id, SEL, id, id, BOOL) = NULL;
-static id hooked_constructStreamConfig(id self, SEL _cmd, id room, id clarityConfig, BOOL isDualDevice) {
-    id cfg = orig_constructStreamConfig ? orig_constructStreamConfig(self, _cmd, room, clarityConfig, isDualDevice) : nil;
-    if (!cfg) return nil;
+static void vcamUpgradeScreenshotStreamConfigIfNeeded(id cfg, const char *tag) {
+    if (!cfg) return;
 
     VCamVideoDecoder *dec = [VCamVideoDecoder sharedDecoder];
     BOOL want1080 = gGameSelected1080p ||
@@ -769,8 +842,8 @@ static id hooked_constructStreamConfig(id self, SEL _cmd, id room, id clarityCon
     NSUInteger curDefBr = [cfg respondsToSelector:getDefBrSel] ? ((NSUInteger (*)(id, SEL))objc_msgSend)(cfg, getDefBrSel) : 0;
 
     if (!want1080) {
-        vcamGameLog(@"constructStreamConfig kept original: %.0fx%.0f defBr=%lu", curSize.width, curSize.height, (unsigned long)curDefBr);
-        return cfg;
+        vcamGameLog(@"%s kept original: %.0fx%.0f defBr=%lu", tag, curSize.width, curSize.height, (unsigned long)curDefBr);
+        return;
     }
 
     // Preserve landscape vs portrait orientation (prefer incoming stream aspect if known)
@@ -813,9 +886,21 @@ static id hooked_constructStreamConfig(id self, SEL _cmd, id room, id clarityCon
         }
     }
 
-    vcamGameLog(@"constructStreamConfig UPGRADED to 1080p: %.0fx%.0f -> %dx%d | defBr %lu -> %lu",
-                curSize.width, curSize.height, targetW, targetH, (unsigned long)curDefBr, (unsigned long)newDef);
+    vcamGameLog(@"%s UPGRADED to 1080p: %.0fx%.0f -> %dx%d | defBr %lu -> %lu",
+                tag, curSize.width, curSize.height, targetW, targetH, (unsigned long)curDefBr, (unsigned long)newDef);
+}
+
+static id (*orig_constructStreamConfig)(id, SEL, id, id, BOOL) = NULL;
+static id hooked_constructStreamConfig(id self, SEL _cmd, id room, id clarityConfig, BOOL isDualDevice) {
+    id cfg = orig_constructStreamConfig ? orig_constructStreamConfig(self, _cmd, room, clarityConfig, isDualDevice) : nil;
+    vcamUpgradeScreenshotStreamConfigIfNeeded(cfg, "constructStreamConfig");
     return cfg;
+}
+
+static id (*orig_buildStreamConfigWithScreenshot)(id, SEL, id) = NULL;
+static id hooked_buildStreamConfigWithScreenshot(id self, SEL _cmd, id screenshotCfg) {
+    vcamUpgradeScreenshotStreamConfigIfNeeded(screenshotCfg, "buildStreamConfigurationWithScreenshotStreamConfig");
+    return orig_buildStreamConfigWithScreenshot ? orig_buildStreamConfigWithScreenshot(self, _cmd, screenshotCfg) : nil;
 }
 
 static BOOL gGameHooksInstalled = NO;
@@ -855,14 +940,30 @@ static void installGameHooksInternal(void) {
     hooked += swizzleMethod(prepDefCls, @"supportedDefinitions", (IMP)hooked_prepSupportedDefinitions, (IMP *)&orig_prepSupportedDefinitions);
     hooked += swizzleMethod(prepDefCls, @"onSelectedModel:", (IMP)hooked_prepOnSelectedModel, (IMP *)&orig_prepOnSelectedModel);
 
+    Class defPanelCls = NSClassFromString(@"GBLDefinitionPanelViewModel");
+    hooked += swizzleMethod(defPanelCls, @"setDatas:", (IMP)hooked_defPanelSetDatas, (IMP *)&orig_defPanelSetDatas);
+    hooked += swizzleMethod(defPanelCls, @"onSelectedModel:", (IMP)hooked_defPanelOnSelectedModel, (IMP *)&orig_defPanelOnSelectedModel);
+
+    Class speedMgrCls = NSClassFromString(@"GBLGameSpeedTestManager");
+    hooked += swizzleMethod(speedMgrCls, @"requestStreamDefinitionData", (IMP)hooked_speedMgrRequestDefData, (IMP *)&orig_speedMgrRequestDefData);
+    hooked += swizzleMethod(speedMgrCls, @"qualitiesInStream:", (IMP)hooked_speedMgrQualitiesInStream, (IMP *)&orig_speedMgrQualitiesInStream);
+
+    Class prepStageCls = NSClassFromString(@"GBLPreparationStageDefinitionManagerServiceImp");
+    hooked += swizzleMethod(prepStageCls, @"requestStreamDefinitionData", (IMP)hooked_prepStageRequestDefData, (IMP *)&orig_prepStageRequestDefData);
+
     Class cfgCtorCls = NSClassFromString(@"IESLiveScreenshotStreamConfigConstructor");
     hooked += swizzleMethod(cfgCtorCls, @"constructStreamConfigWithRoom:clarityConfig:isDualDevice:",
                             (IMP)hooked_constructStreamConfig, (IMP *)&orig_constructStreamConfig);
 
+    Class pushStreamerCls = NSClassFromString(@"IESLiveScreencastPushStreamerImpl_Tiktok");
+    hooked += swizzleMethod(pushStreamerCls, @"buildStreamConfigurationWithScreenshotStreamConfig:",
+                            (IMP)hooked_buildStreamConfigWithScreenshot, (IMP *)&orig_buildStreamConfigWithScreenshot);
+
     if (hooked > 0) {
         gGameHooksInstalled = YES;
-        vcamGameLog(@"Installed %d Mobile Gaming LIVE hooks (comm=%d frag=%d hub=%d prepDef=%d cfgCtor=%d)",
-                    hooked, commCls != nil, fragCls != nil, hubCls != nil, prepDefCls != nil, cfgCtorCls != nil);
+        vcamGameLog(@"Installed %d Mobile Gaming LIVE hooks (comm=%d frag=%d hub=%d defPanel=%d speedMgr=%d streamer=%d)",
+                    hooked, commCls != nil, fragCls != nil, hubCls != nil,
+                    defPanelCls != nil, speedMgrCls != nil, pushStreamerCls != nil);
     } else {
         vcamGameLog(@"Waiting for MusicallyCore classes (comm=%d frag=%d hub=%d)",
                     commCls != nil, fragCls != nil, hubCls != nil);

@@ -140,6 +140,7 @@ static size_t vcamFindStartCode(const uint8_t *buf, size_t len, size_t start, si
 
     __weak id _communicator;   // IESLiveMTRoomExtensionCommunicatorImpl
     __weak id _screenshotHub;  // IESLiveScreenshotHubImpl
+    __weak id _pushStreamer;   // IESLiveScreencastPushStreamerImpl_Tiktok
 
     BOOL _streamReady;
     BOOL _paused;
@@ -186,6 +187,42 @@ static size_t vcamFindStartCode(const uint8_t *buf, size_t len, size_t start, si
     dispatch_async(_pumpQueue, ^{
         self->_screenshotHub = hub;
     });
+}
+
+- (void)_registerPushStreamer:(id)streamer {
+    if (!streamer) return;
+    dispatch_async(_pumpQueue, ^{
+        self->_pushStreamer = streamer;
+    });
+}
+
+- (void)_logLiveCoreStatsLocked {
+    id ps = _pushStreamer;
+    if (!ps) return;
+    @try {
+        SEL sendCntSel = NSSelectorFromString(@"videoDataSendCount");
+        SEL dropCntSel = NSSelectorFromString(@"videoDataDropCount");
+        SEL audCntSel  = NSSelectorFromString(@"appAudioBufferCount");
+        SEL audDropSel = NSSelectorFromString(@"appAudioBufferDropCount");
+        SEL brSel      = NSSelectorFromString(@"bitrate");
+        SEL fpsSel     = NSSelectorFromString(@"pushFPS");
+        SEL protoSel   = NSSelectorFromString(@"pushProtocol");
+        SEL extraSel   = NSSelectorFromString(@"livecoreExtraInfo");
+
+        NSInteger vSend = [ps respondsToSelector:sendCntSel] ? ((NSInteger (*)(id, SEL))objc_msgSend)(ps, sendCntSel) : -1;
+        NSInteger vDrop = [ps respondsToSelector:dropCntSel] ? ((NSInteger (*)(id, SEL))objc_msgSend)(ps, dropCntSel) : -1;
+        NSInteger aSend = [ps respondsToSelector:audCntSel]  ? ((NSInteger (*)(id, SEL))objc_msgSend)(ps, audCntSel)  : -1;
+        NSInteger aDrop = [ps respondsToSelector:audDropSel] ? ((NSInteger (*)(id, SEL))objc_msgSend)(ps, audDropSel) : -1;
+        NSInteger br    = [ps respondsToSelector:brSel]      ? ((NSInteger (*)(id, SEL))objc_msgSend)(ps, brSel)      : -1;
+        NSInteger fps   = [ps respondsToSelector:fpsSel]     ? ((NSInteger (*)(id, SEL))objc_msgSend)(ps, fpsSel)     : -1;
+        id proto        = [ps respondsToSelector:protoSel]   ? ((id (*)(id, SEL))objc_msgSend)(ps, protoSel)          : @"";
+        id extra        = [ps respondsToSelector:extraSel]   ? ((id (*)(id, SEL))objc_msgSend)(ps, extraSel)          : nil;
+
+        vcamGameLog(@"[RTMP-STATS] vSend=%ld vDrop=%ld aSend=%ld aDrop=%ld br=%ld pushFPS=%ld proto=%@ extra=%@",
+                    (long)vSend, (long)vDrop, (long)aSend, (long)aDrop, (long)br, (long)fps, proto ?: @"", extra ?: @"{}");
+    } @catch (NSException *ex) {
+        vcamGameLog(@"[RTMP-STATS] exception: %@", ex);
+    }
 }
 
 - (void)_triggerSyntheticExtensionLaunchFromFragment:(id)startFragment {
@@ -411,6 +448,9 @@ static size_t vcamFindStartCode(const uint8_t *buf, size_t len, size_t start, si
         if (cnt == 1 || cnt % 150 == 0) {
             vcamGameLog(@"Game Video sent #%llu (%dx%d idr=%d bytes=%zu ptsUs=%lld)",
                         cnt, w, h, (int)hasIDR, vLen, nowUs);
+            if (cnt % 150 == 0) {
+                [self _logLiveCoreStatsLocked];
+            }
         }
     });
 }
@@ -592,7 +632,9 @@ static void hooked_commCloseConnect(id self, SEL _cmd) {
 }
 
 static void hooked_commPassMessage(id self, SEL _cmd, id msg, NSInteger key) {
-    vcamGameLog(@"IESLiveMTRoomExtensionCommunicatorImpl.passMessage key=%ld msg=%@", (long)key, msg);
+    if (key != 18) { // Skip 1Hz heartbeat spam (key=18)
+        vcamGameLog(@"IESLiveMTRoomExtensionCommunicatorImpl.passMessage key=%ld msg=%@", (long)key, msg);
+    }
     if (orig_commPassMessage) orig_commPassMessage(self, _cmd, msg, key);
 }
 
@@ -664,6 +706,8 @@ static id vcamCreateGame1080DefinitionModel(void) {
     return m;
 }
 
+static BOOL gLoggedHas1080Once = NO;
+
 static NSArray *vcamEnsureGame1080InDefinitions(NSArray *list, const char *tag) {
     if (![list isKindOfClass:[NSArray class]]) return list;
     SEL nameSel = NSSelectorFromString(@"name");
@@ -679,7 +723,10 @@ static NSArray *vcamEnsureGame1080InDefinitions(NSArray *list, const char *tag) 
         }
     }
     if (has1080) {
-        vcamGameLog(@"%s already has 1080p: [%@]", tag, [desc componentsJoinedByString:@", "]);
+        if (!gLoggedHas1080Once) {
+            gLoggedHas1080Once = YES;
+            vcamGameLog(@"%s already has 1080p: [%@]", tag, [desc componentsJoinedByString:@", "]);
+        }
         return list;
     }
     id m1080 = vcamCreateGame1080DefinitionModel();
@@ -960,6 +1007,7 @@ static void vcamUpgradeScreenshotStreamConfigIfNeeded(id cfg, const char *tag) {
 
     if ([cfg respondsToSelector:getSdkSel] && [cfg respondsToSelector:setSdkSel]) {
         id sdkParams = ((id (*)(id, SEL))objc_msgSend)(cfg, getSdkSel);
+        vcamGameLog(@"%s RAW rtmpPushSdkParams (class=%@): %@", tag, sdkParams ? NSStringFromClass([sdkParams class]) : @"nil", sdkParams);
         if ([sdkParams isKindOfClass:[NSString class]]) {
             NSData *d = [(NSString *)sdkParams dataUsingEncoding:NSUTF8StringEncoding];
             id parsed = d ? [NSJSONSerialization JSONObjectWithData:d options:NSJSONReadingMutableContainers error:nil] : nil;
@@ -969,12 +1017,14 @@ static void vcamUpgradeScreenshotStreamConfigIfNeeded(id cfg, const char *tag) {
                 NSString *outStr = outData ? [[NSString alloc] initWithData:outData encoding:NSUTF8StringEncoding] : nil;
                 if (outStr) {
                     ((void (*)(id, SEL, id))objc_msgSend)(cfg, setSdkSel, outStr);
+                    vcamGameLog(@"%s PATCHED rtmpPushSdkParams: %@", tag, outStr);
                 }
             }
         } else if ([sdkParams isKindOfClass:[NSDictionary class]]) {
             NSMutableDictionary *mut = [(NSDictionary *)sdkParams mutableCopy];
             vcamPatchSdkParamsDict(mut, targetW, targetH);
             ((void (*)(id, SEL, id))objc_msgSend)(cfg, setSdkSel, mut);
+            vcamGameLog(@"%s PATCHED rtmpPushSdkParams(dict): %@", tag, mut);
         }
     }
 
@@ -991,8 +1041,29 @@ static id hooked_constructStreamConfig(id self, SEL _cmd, id room, id clarityCon
 
 static id (*orig_buildStreamConfigWithScreenshot)(id, SEL, id) = NULL;
 static id hooked_buildStreamConfigWithScreenshot(id self, SEL _cmd, id screenshotCfg) {
+    [[VCamGameBridge sharedBridge] _registerPushStreamer:self];
     vcamUpgradeScreenshotStreamConfigIfNeeded(screenshotCfg, "buildStreamConfigurationWithScreenshotStreamConfig");
-    return orig_buildStreamConfigWithScreenshot ? orig_buildStreamConfigWithScreenshot(self, _cmd, screenshotCfg) : nil;
+    id outCfg = orig_buildStreamConfigWithScreenshot ? orig_buildStreamConfigWithScreenshot(self, _cmd, screenshotCfg) : nil;
+    if (outCfg) {
+        @try {
+            SEL outSizeSel = NSSelectorFromString(@"outputSize");
+            SEL brSel = NSSelectorFromString(@"bitrate");
+            SEL maxBrSel = NSSelectorFromString(@"maxBitrate");
+            SEL minBrSel = NSSelectorFromString(@"minBitrate");
+            SEL fpsSel = NSSelectorFromString(@"videoFPS");
+            CGSize osz = [outCfg respondsToSelector:outSizeSel] ? ((CGSize (*)(id, SEL))objc_msgSend)(outCfg, outSizeSel) : CGSizeZero;
+            NSUInteger obr = [outCfg respondsToSelector:brSel] ? ((NSUInteger (*)(id, SEL))objc_msgSend)(outCfg, brSel) : 0;
+            NSUInteger omax = [outCfg respondsToSelector:maxBrSel] ? ((NSUInteger (*)(id, SEL))objc_msgSend)(outCfg, maxBrSel) : 0;
+            NSUInteger omin = [outCfg respondsToSelector:minBrSel] ? ((NSUInteger (*)(id, SEL))objc_msgSend)(outCfg, minBrSel) : 0;
+            NSUInteger ofps = [outCfg respondsToSelector:fpsSel] ? ((NSUInteger (*)(id, SEL))objc_msgSend)(outCfg, fpsSel) : 0;
+            vcamGameLog(@"[LiveStreamConfig] class=%@ outputSize=%.0fx%.0f br=%lu max=%lu min=%lu fps=%lu",
+                        NSStringFromClass([outCfg class]), osz.width, osz.height,
+                        (unsigned long)obr, (unsigned long)omax, (unsigned long)omin, (unsigned long)ofps);
+        } @catch (NSException *ex) {
+            vcamGameLog(@"[LiveStreamConfig] inspect exception: %@", ex);
+        }
+    }
+    return outCfg;
 }
 
 static BOOL gGameHooksInstalled = NO;
